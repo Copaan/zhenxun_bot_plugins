@@ -15,7 +15,7 @@ __plugin_meta__ = PluginMetadata(
     usage="",
     extra=PluginExtraData(
         author="HibiKier & yajiwa",
-        version="0.8.1",
+        version="0.8.2",
         plugin_type=PluginType.PARENT,
         configs=[
             RegisterConfig(

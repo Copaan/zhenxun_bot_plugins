@@ -1,15 +1,18 @@
 from io import BytesIO
 
 from nonebot.adapters import Bot, Event
+from nonebot.plugin import get_plugin_by_module_name
 from nonebot.typing import T_State
 from nonebot_plugin_alconna import At as alcAt
 from nonebot_plugin_alconna import Text as alcText
 from nonebot_plugin_alconna import UniMsg
 from nonebot_plugin_session import EventSession
 from PIL import Image
+
 from zhenxun.services.log import logger
 from zhenxun.utils.http_utils import AsyncHttpx
 
+from ._config import WordType
 from ._data_source import get_img_and_at_list
 from ._model import WordBank
 
@@ -66,6 +69,21 @@ async def check(
         return False
     match_entry = await WordBank.match_entry(session.id3 or session.id2, problem)
     if match_entry is not None:
+        if match_entry.word_type == WordType.FUZZY.value:
+            plugin = get_plugin_by_module_name("zhenxun.builtin_plugins.ai_chat")
+            expects = (
+                getattr(plugin.module, "expects_direct_message", None)
+                if plugin
+                else None
+            )
+            if expects:
+                try:
+                    if await expects(bot, event, message):
+                        return False
+                except Exception as error:
+                    logger.debug(
+                        f"AI 唤醒状态不可用：{type(error).__name__}", "词条检测"
+                    )
         state["problem"] = problem  # type: ignore
         state["word_bank_match"] = match_entry  # type: ignore
         return True
