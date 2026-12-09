@@ -556,7 +556,7 @@
         "description": "每日追踪并推送 GPT / Claude / Antigravity 官方额度重置动态与节奏推算",
         "usage": "被动推送：\n        开启 AI重置推送 / 关闭 AI重置推送\n        开启后每日定时自动推送三家 AI 额度重置日报图片（昼夜样式随时间自动切换）\n\n    手动查询：\n        ai重置\n        直接查询最新重置情况（结果缓存 5 分钟）",
         "author": "zhenxun",
-        "version": "0.1.0",
+        "version": "0.1.1",
         "plugin_type": "NORMAL",
         "is_dir": true
     }

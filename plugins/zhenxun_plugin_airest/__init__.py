@@ -29,7 +29,7 @@ __plugin_meta__ = PluginMetadata(
     """.strip(),
     extra=PluginExtraData(
         author="zhenxun",
-        version="0.1.0",
+        version="0.1.1",
         menu_type="订阅",
         commands=[
             Command(command="ai重置"),
@@ -140,9 +140,8 @@ async def push_daily_report(*, force: bool = True) -> None:
         logger.error("每日 AI 重置日报推送失败", TASK_MODULE, e=e)
 
 
-@driver.on_startup
-async def _register_daily_job() -> None:
-    """启动时按配置注册每日被动推送定时任务"""
+def _schedule_daily_job() -> None:
+    """按当前配置注册或更新每日被动推送定时任务"""
     hour, minute = get_push_time()
     scheduler.add_job(
         push_daily_report,
@@ -156,6 +155,16 @@ async def _register_daily_job() -> None:
         f"已注册每日 AI 重置推送任务：{hour:02d}:{minute:02d}",
         TASK_MODULE,
     )
+
+
+@driver.on_startup
+async def _register_daily_job() -> None:
+    """启动时按配置注册每日被动推送定时任务"""
+    _schedule_daily_job()
+
+
+if getattr(scheduler, "running", False):
+    _schedule_daily_job()
 
 
 @_query_matcher.handle()
