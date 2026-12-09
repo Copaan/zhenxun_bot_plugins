@@ -139,6 +139,7 @@ async def get_chat_history(
     filters = {"bot_id": bot_id} if bot_id else {}
     date_list = await _read_db(
         lambda: ChatHistory.filter(
+            is_bot=False,
             **filters,
             user_id=user_id,
             group_id=group_id,
@@ -213,7 +214,7 @@ async def get_user_info(
 
     chat_count = await _read_db(
         lambda: ChatHistory.filter(
-            user_id=user_id, group_id=group_id, **history_filters
+            is_bot=False, user_id=user_id, group_id=group_id, **history_filters
         ).count(),
         "MyInfo.chat_count",
         0,

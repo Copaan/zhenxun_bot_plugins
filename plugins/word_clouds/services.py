@@ -135,6 +135,7 @@ class DataService:
         time_range: tuple[datetime, datetime],
         *,
         platform_scope: str | None = None,
+        bot_id: str | None = None,
     ) -> MessageData | None:
         """获取消息数据"""
         start, stop = time_range
@@ -142,7 +143,11 @@ class DataService:
         messages_list = [
             message
             async for chunk in DataService.get_messages_stream(
-                user_id, group_id, time_range, platform_scope=platform_scope
+                user_id,
+                group_id,
+                time_range,
+                platform_scope=platform_scope,
+                bot_id=bot_id,
             )
             for message in chunk
         ]
@@ -163,41 +168,46 @@ class DataService:
         user_id: int | None,
         group_id: int,
         time_range: tuple[datetime, datetime],
-        chunk_size: int = 50000,
+        chunk_size: int = 1000,
         *,
         platform_scope: str | None = None,
+        bot_id: str | None = None,
     ) -> AsyncGenerator[list[str], None]:
         """
         以流式（异步生成器）方式分块获取消息数据。
         这用于处理可能导致内存溢出的大量数据查询。
         """
         start, stop = time_range
-        offset = 0
-
-        while True:
-            query = ChatHistory.scoped_query(
-                platform_scope=platform_scope,
-                group_id=str(group_id),
-                is_bot=False,
-                create_time__gte=start,
-                create_time__lte=stop,
+        query = ChatHistory.scoped_query(
+            platform_scope=platform_scope,
+            group_id=str(group_id),
+            is_bot=False,
+            create_time__gte=start,
+            create_time__lte=stop,
+        )
+        if user_id:
+            query = query.filter(user_id=str(user_id))
+        if bot_id:
+            query = query.filter(bot_id=bot_id)
+        if stream := getattr(ChatHistory, "plain_text_batches", None):
+            async for texts in stream(query, chunk_size):
+                yield texts
+            return
+        high = await query.order_by("-id").limit(1).values_list("id", flat=True)
+        if not high:
+            return
+        cursor, size = 0, max(1, min(chunk_size, 1000))
+        while cursor < high[0]:
+            rows = (
+                await query.filter(id__gt=cursor, id__lte=high[0])
+                .order_by("id")
+                .limit(size)
+                .values_list("id", "plain_text")
             )
-            if user_id:
-                query = query.filter(user_id=str(user_id))
-
-            messages_list = (
-                await query.order_by("id").offset(offset).limit(chunk_size).all()
-            )
-
-            if not messages_list:
+            if not rows:
                 break
-
-            yield [i.plain_text for i in messages_list if i.plain_text]
-
-            if len(messages_list) < chunk_size:
-                break
-
-            offset += chunk_size
+            cursor = rows[-1][0]
+            yield [text for _, text in rows if text]
 
 
 class TextProcessor:
@@ -534,7 +544,7 @@ class WordCloudCache:
             params.end_time,
         )
         return self._create_hash_key(
-            f"scoped-v1:{params.platform_scope or ''}:{date_key}"
+            f"scoped-v2:{params.bot_id or ''}:{params.platform_scope or ''}:{date_key}"
         )
 
     def _calculate_ttl(

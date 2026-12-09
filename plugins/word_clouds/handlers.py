@@ -1,8 +1,8 @@
 import asyncio
-import uuid
 from collections import Counter
 from datetime import datetime as dt
 from typing import Any, cast
+import uuid
 
 from nonebot import get_driver
 from nonebot.adapters.onebot.v11 import Bot, Message
@@ -12,6 +12,7 @@ from nonebot.matcher import Matcher
 from nonebot.params import Arg
 from nonebot.typing import T_State
 from nonebot_plugin_alconna import Arparma, At, Match
+
 from zhenxun.services.log import logger
 from zhenxun.utils.message import MessageUtils
 from zhenxun.utils.platform import PlatformUtils
@@ -204,7 +205,7 @@ class CloudHandler:
 
                 word_frequencies: Counter = Counter()
                 total_messages_processed = 0
-                chunk_size = 50000
+                chunk_size = 1000
                 logger.info(f"任务 {task_id}，启动流式处理，批次大小: {chunk_size}")
 
                 stream = DataService.get_messages_stream(
@@ -213,6 +214,7 @@ class CloudHandler:
                     (start_tz, stop_tz),
                     platform_scope=params.platform_scope,
                     chunk_size=chunk_size,
+                    bot_id=params.bot_id,
                 )
 
                 async for message_chunk in stream:
@@ -353,6 +355,7 @@ class CloudHandler:
             group_id,
             (start_tz, stop_tz),
             platform_scope=PlatformUtils.get_platform_scope(event),
+            bot_id=str(event.self_id),
         )
 
         is_target_group = self._is_target_group(event, target_group_id)
@@ -529,8 +532,7 @@ class CloudHandler:
             return f"{start.strftime('%Y-%m-%d')}"
         elif (
             (stop - start).days <= 7
-            or start.year == stop.year
-            and start.month == stop.month
+            or (start.year == stop.year and start.month == stop.month)
             or start.year == stop.year
         ):
             return f"{start.strftime('%Y-%m-%d')} 至 {stop.strftime('%Y-%m-%d')}"

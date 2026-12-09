@@ -1,0 +1,170 @@
+{% extends 'partials/_base.html' %}
+
+{% block title %}{{ data.title }}{% endblock %}
+
+{% block page_styles %}
+<style>
+    {% include './style.css' %}
+</style>
+{% endblock %}
+
+{% block body_content %}
+{% if data.night %}
+{% set figures = [
+    'night/149001105.webp',
+    'night/123430532.webp',
+    'night/131520918-0.webp',
+    'night/127657930.webp',
+    'night/127579503.webp',
+    'night/145931793.webp'
+] %}
+<style>html, body { background: #15131c; }</style>
+{% else %}
+{% set figures = [
+    'day/114293683.webp',
+    'day/126833712.webp',
+    'day/127277055.webp',
+    'day/128290410.webp',
+    'day/130444369.webp',
+    'day/131520918-1.webp',
+    'day/132127627.webp',
+    'day/133934441.webp',
+    'day/138494183.webp',
+    'day/139187245.webp',
+    'day/140184320.webp',
+    'day/145120555.webp',
+    'day/147438979.webp',
+    'day/150992028.webp',
+    'day/151004717.webp',
+    'day/151224709.webp'
+] %}
+<style>html, body { background: #fdeef3; }</style>
+{% endif %}
+{% set figure = data.custom_figure or asset('ui/mahiro/' ~ (figures | random)) %}
+
+<div class="page{% if data.night %} night{% endif %}{% if figure %} with-figure{% endif %}">
+    <div class="container">
+        <header class="hero">
+            <div class="hero-main">
+                <p class="kicker">{{ data.eyebrow }}</p>
+                <h1>{{ data.title }}</h1>
+                <div class="chips">
+                    {% for chip in data.chips %}
+                    <span>{{ chip }}</span>
+                    {% endfor %}
+                </div>
+                <div class="stats">
+                    {% for st in data.stats %}
+                    <div class="stat-box">
+                        <b>{{ st.num }}</b>
+                        <span>{{ st.label }}</span>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+            {% if figure %}
+            <img class="figure" src="{{ figure }}" alt="">
+            {% endif %}
+        </header>
+
+        <section class="cards">
+            {% for card in data.cards %}
+            <article class="card status-{{ card.status_key }}">
+                <div class="card-head">
+                    <div class="brand">
+                        <div class="title-row">
+                            <span class="glow-dot"></span>
+                            <h2>{{ card.name }}</h2>
+                            <span class="provider-tag">{{ card.badge }}</span>
+                            <span class="status-pill st-{{ card.status_key }}">
+                                <i class="st-dot"></i>{{ card.status_label }}
+                            </span>
+                        </div>
+                        <p class="subtitle">
+                            {{ card.product }} · 追踪 {{ card.handle }}
+                            {% if card.latest_scope %} · 范围：{{ card.latest_scope }}{% endif %}
+                        </p>
+                    </div>
+                    <div class="elapsed">
+                        <div class="elapsed-num">
+                            <b>{{ card.days_since_num }}</b><span>{{ card.days_since_unit }}</span>
+                        </div>
+                        <p class="elapsed-sub">
+                            上次 {{ card.last_reset_time }}{% if card.last_reset_type %} · {{ card.last_reset_type }}{% endif %}
+                        </p>
+                    </div>
+                </div>
+
+                {% if card.has_error %}
+                <div class="error-box">
+                    数据拉取失败：{{ card.error_text }}（稍后将自动重试）
+                </div>
+                {% else %}
+                {% if card.alert_banner %}
+                <div class="notice-banner notice-alert">
+                    <span class="notice-tag">动态提醒</span>
+                    <span class="notice-text">{{ card.alert_banner }}</span>
+                </div>
+                {% endif %}
+
+                {% if card.usable_until_badge %}
+                <div class="notice-banner notice-offer">
+                    <span class="notice-tag">赠券时效</span>
+                    <span class="notice-text">{{ card.usable_until_badge }}</span>
+                </div>
+                {% endif %}
+
+                <div class="forecast-block">
+                    <div class="forecast-head">
+                        <span class="forecast-headline">{{ card.prediction_headline }}</span>
+                        <span class="forecast-window">{{ card.prediction_window }}</span>
+                    </div>
+                    <div class="progress-track">
+                        <div class="progress-fill st-{{ card.status_key }}" style="width: {{ card.progress }}%"></div>
+                    </div>
+                </div>
+
+                <div class="metrics">
+                    {% for m in card.metrics %}
+                    <div class="metric-box">
+                        <span class="m-label">{{ m.label }}</span>
+                        <b class="m-val">{{ m.value }}</b>
+                    </div>
+                    {% endfor %}
+                </div>
+
+                {% if card.latest_summary %}
+                <div class="quote-box">
+                    <span class="quote-label">最新记录</span>
+                    <p class="quote-text">{{ card.latest_summary }}</p>
+                </div>
+                {% endif %}
+
+                <div class="card-foot">
+                    <div class="timeline-strip">
+                        <span class="strip-label">近期节奏</span>
+                        {% for item in card.recent_items %}
+                        <span class="day-pill{% if item.type_key == 'banked' %} banked{% endif %}">
+                            {{ item.date }}{% if item.type_key == 'banked' %}<em>券</em>{% endif %}
+                        </span>
+                        {% if item.gap and not loop.last %}
+                        <span class="gap-tag">{{ item.gap }}</span>
+                        {% endif %}
+                        {% endfor %}
+                    </div>
+                    <span class="source-tag">
+                        源：{{ card.source_name }}{% if card.from_cache %}（缓存）{% endif %}
+                    </span>
+                </div>
+                {% endif %}
+            </article>
+            {% endfor %}
+        </section>
+
+        <p class="disclaimer">{{ data.footnote }}</p>
+    </div>
+    {% include 'partials/_footer.html' %}
+</div>
+{% endblock %}
+
+{% block footer %}{% endblock %}
