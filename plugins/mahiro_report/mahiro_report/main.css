@@ -1,307 +1,559 @@
+.page {
+  --bg: #fdeef3;
+  --ink: #3a2a33;
+  --sub: #8a6a78;
+  --hero-bg: linear-gradient(125deg, #f06292 0%, #f48fb1 58%, #f8bbd0 100%);
+  --hero-border: transparent;
+  --hero-shadow: 0 10px 26px rgba(240, 98, 146, 0.22);
+  --hero-title: #fff;
+  --kicker: rgba(255, 255, 255, 0.92);
+  --chip-bg: rgba(255, 255, 255, 0.24);
+  --chip-border: transparent;
+  --chip-ink: #fff;
+  --stat-bg: rgba(255, 255, 255, 0.22);
+  --stat-border: transparent;
+  --stat-num: #fff;
+  --stat-label: rgba(255, 255, 255, 0.92);
+
+  --card-bg: #fff;
+  --card-border: transparent;
+  --card-top: linear-gradient(90deg, #f48fb1, #f06292);
+  --card-shadow: 0 6px 18px rgba(173, 20, 87, 0.08);
+  --title: #c2185b;
+  --num: #c2185b;
+  --soft: #fff5f8;
+  --soft-border: #f8d6e3;
+  --pill-bg: #fff0f5;
+  --pill-border: #f8c6d8;
+  --pill-ink: #ad1457;
+  --it-pill-bg: #eef7ff;
+  --it-pill-border: #cde4fb;
+  --it-pill-ink: #1e6bb8;
+  --line: #f7e3ec;
+  --cover-bg: linear-gradient(135deg, #ffe3ee, #fce4ec);
+  --cover-shadow: 0 4px 12px rgba(173, 20, 87, 0.1);
+  --mono: "Cascadia Mono", "Consolas", monospace;
+
+  width: 760px;
+  padding: 24px;
+  box-sizing: border-box;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: "AlibabaHealthFont2", sans-serif;
+}
+
+.page.night {
+  --bg: #15131c;
+  --ink: #e9e3ef;
+  --sub: #a99fb8;
+  --hero-bg: radial-gradient(circle at 0% 0%, rgba(240, 98, 146, 0.36), transparent 56%),
+    linear-gradient(135deg, #241f31, #1b1826);
+  --hero-border: #3a3150;
+  --hero-shadow: none;
+  --hero-title: #fff;
+  --kicker: #f48fb1;
+  --chip-bg: #201c2b;
+  --chip-border: #3a3150;
+  --chip-ink: #d8cfe4;
+  --stat-bg: #201c2b;
+  --stat-border: #3a3150;
+  --stat-num: #7fe3d4;
+  --stat-label: #a99fb8;
+
+  --card-bg: #1e1a28;
+  --card-border: #332b45;
+  --card-top: #332b45;
+  --card-shadow: none;
+  --title: #fff;
+  --num: #7fe3d4;
+  --soft: #161320;
+  --soft-border: #2f2842;
+  --pill-bg: #272038;
+  --pill-border: #3c3254;
+  --pill-ink: #f48fb1;
+  --it-pill-bg: rgba(127, 227, 212, 0.14);
+  --it-pill-border: rgba(127, 227, 212, 0.3);
+  --it-pill-ink: #7fe3d4;
+  --line: #2d263e;
+  --cover-bg: linear-gradient(135deg, #2a223b, #1d1829);
+  --cover-shadow: none;
+}
+
+html,
 body {
-  position: absolute;
-  left: -8px;
-  top: -8px;
+  margin: 0;
+  padding: 0;
 }
 
-@font-face {
-  font-family: "Noto Sans SC B";
-  src: url("./res/font/NotoSansSC-Bold.otf") format("opentype");
-  font-weight: 700;
-  font-style: normal;
-  font-display: swap;
+.page.with-figure {
+  padding-top: 66px;
 }
 
-@font-face {
-  font-family: "Noto Sans SC";
-  src: url("./res/font/NotoSansSC-Regular.otf") format("opentype");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "SSFangTangTi";
-  src: url("./res/font/SSFangTangTi.ttf");
-}
-
-.wrapper {
-  /* height: 1885px; */
-  width: 578px;
-  background-color: #ffc0cb;
-  position: relative;
-  padding: 15px;
-  /* box-sizing: border-box; */
-}
-
-.main {
-  /* height: 1860px; */
-  width: 555px;
-  background-color: #fffbfc;
-  position: relative;
-  border-radius: 10px;
-  padding: 10px;
-}
-
-.top-border {
+.container {
+  width: 100%;
   display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
-.zx-img {
-  height: 155px;
-}
-
-.top-title {
+/* Hero Banner */
+.hero {
   position: relative;
-  width: 322px;
+  padding: 22px 26px;
+  border-radius: 20px;
+  background: var(--hero-bg);
+  border: 1px solid var(--hero-border);
+  box-shadow: var(--hero-shadow);
 }
 
-.zx-title {
-  font-family: "SSFangTangTi";
-  color: #f7a0b5;
-  font-size: 87px;
+.with-figure .hero-main {
+  margin-right: 196px;
+}
+
+.figure {
   position: absolute;
-  top: -73px;
-  left: -10px;
+  right: 16px;
+  bottom: 0;
+  height: 224px;
+  max-width: 196px;
+  object-fit: contain;
+  object-position: bottom;
+  pointer-events: none;
 }
 
-.zx-tip {
-  color: #f7c1d4;
-  font-family: "Noto Sans SC B";
-  font-size: 33px;
-  position: absolute;
-  top: 73px;
-  left: 20px;
-}
-
-.top-date {
-  background-color: #fdf1f5;
-  border-radius: 10px;
-  height: 108px;
-  width: 120px;
-  margin-top: 30px;
-  /* margin-left: 67px; */
-  position: relative;
-  box-shadow: 4px 4px 8px rgba(208, 178, 188, 0.7);
-}
-
-.top-date-week {
-  color: #f384a7;
-  font-size: 35px;
-  font-family: "Noto Sans SC B";
-  position: absolute;
-  left: 40px;
-  top: -34px;
-}
-
-.top-date-date {
-  color: white;
-  font-family: "Noto Sans SC B";
+.kicker {
+  margin: 0;
   font-size: 12px;
-  background-color: #f8a1b8;
-  margin-top: 50px;
-  height: 25px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  letter-spacing: 2.2px;
+  color: var(--kicker);
 }
 
-.top-date-cn {
-  font-family: "Noto Sans SC B";
-  color: #f384a7;
-  font-size: 15px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  line-height: 0;
+.brand-title {
+  margin: 4px 0 10px;
+  font-family: "SSFangTangTi", "AlibabaHealthFont2", sans-serif;
+  font-size: 38px;
+  font-weight: normal;
+  line-height: 1.12;
+  letter-spacing: 2px;
+  color: var(--hero-title);
 }
 
-.one-border {
-  display: flex;
-  height: 320px;
-  margin-top: 50px;
-  font-family: "Noto Sans SC";
-}
-
-.moyu-border {
-  font-family: "Noto Sans SC";
-  height: 240px;
-  padding: 15px 10px;
-  border-radius: 10px;
-  border: #e5aabe 3px solid;
-  width: 157px;
-  position: relative;
-}
-
-.moyu-title {
-  border: #e5aabe 2px solid;
-  position: absolute;
-  background-color: #fefbfc;
-  align-items: center;
-  justify-content: center;
-  border-radius: 10px;
-  color: #fd9fb5;
-  padding: 5px 10px;
-  font-size: 14px;
-  font-family: "Noto Sans SC B";
-  top: -19px;
-  left: 37px;
-  display: flex;
-}
-
-.title-img {
-  height: 15px;
-  width: 15px;
-  margin-right: 5px;
-}
-
-.moyu-inner {
-  display: flex;
-  line-height: 15px;
-  font-size: 13px;
-}
-
-.moyu-day {
-  width: 37px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.moyu-day-name {
-  color: #dda6b8;
-  background-color: #fff9fb;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 55px;
-}
-
-.bili-border {
-  font-family: "Noto Sans SC";
-  border: #e5aabe 3px solid;
-  height: 240px;
-  margin-left: 15px;
-  padding: 15px 10px 15px 40px;
-  border-radius: 10px;
-  width: 300px;
-  position: relative;
-  font-size: 13px;
-}
-
-.bili-text {
-  display: flex;
-  align-items: center;
-  line-height: 5px;
-  margin-top: 7px;
-  margin-bottom: 6px;
-}
-
-.hot-text {
-  background-color: #e38c84;
-  height: 17px;
-  width: 17px;
-  color: white;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-right: 5px;
-  border-radius: 2px;
-}
-
-.two-border {
-  border: #e5aabe 3px solid;
-  width: 512px;
-  height: 370px;
-  border-radius: 10px;
-  position: relative;
-  padding: 17px;
-  font-family: "Noto Sans SC";
-  background-color: #fffbfc;
-}
-
-.two-border-border {
+.chips {
   display: flex;
   flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
 }
 
-
-.anime-border {
-  height: 170px;
-  width: 105px;
-  font-size: 10px;
-  font-size: 13px;
-  text-align: center;
-  line-height: 3px;
-  margin: 8px 10px;
-  line-height: 15px;
+.chips span {
+  display: inline-block;
+  padding: 3px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--chip-bg);
+  border: 1px solid var(--chip-border);
+  color: var(--chip-ink);
 }
 
-.anime-text {
-  overflow: hidden;
-  margin-top: 3px;
-  height: 48px;
+.stats {
+  display: flex;
+  gap: 10px;
 }
 
-.anime-img {
-  height: 130px;
-  width: 105px;
+.stat-box {
+  min-width: 98px;
+  padding: 9px 14px;
+  border-radius: 14px;
+  background: var(--stat-bg);
+  border: 1px solid var(--stat-border);
 }
 
-.three-border {
-  border: #e5aabe 3px solid;
-  width: 552px;
-  border-radius: 10px;
+.stat-box b {
+  display: block;
+  font-size: 20px;
+  line-height: 1.2;
+  color: var(--stat-num);
+}
+
+.stat-box span {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--stat-label);
+}
+
+/* Cards */
+.card {
   position: relative;
-  /* float: left; */
-  padding: 17px;
-  font-family: "Noto Sans SC";
-  margin-top: 46px;
-  background-color: #fffbfc;
-  font-size: 15px;
+  overflow: hidden;
+  padding: 18px 20px;
+  border-radius: 18px;
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--card-shadow);
   box-sizing: border-box;
 }
 
-.four-border {
-  border: #e5aabe 3px solid;
-  width: 512px;
-  border-radius: 10px;
-  position: relative;
-  /* float: left; */
-  padding: 17px;
-  font-family: "Noto Sans SC";
-  margin-top: 46px;
-  background-color: #fffbfc;
-  font-size: 15px;
+.page:not(.night) .card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 4px;
+  background: var(--card-top);
 }
 
-.five-border {
-  border: #e5aabe 3px solid;
-  width: 520px;
-  border-radius: 10px;
-  position: relative;
-  /* float: left; */
-  padding: 13px;
-  font-family: "Noto Sans SC";
-  margin-top: 46px;
-  font-size: 19px;
-  color: #efacc3;
-  font-weight: 600;
-  background-color: #fffbfc;
+.sec-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
 }
 
-.normal-text {
+.glow-dot {
+  display: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f06292;
+  box-shadow: 0 0 9px #f06292;
+  flex-shrink: 0;
+}
+
+.night .glow-dot {
+  display: inline-block;
+}
+
+.sec-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.sec-head h2 {
+  margin: 0;
+  font-size: 18px;
+  color: var(--title);
+}
+
+.count-pill {
+  margin-left: auto;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--pill-bg);
+  border: 1px solid var(--pill-border);
+  color: var(--pill-ink);
+}
+
+/* Top 2-Column Grid: Moyu + Bilibili */
+.top-grid {
+  display: flex;
+  gap: 16px;
+  align-items: stretch;
+}
+
+.card-moyu {
+  width: 248px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.card-bili {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.next-holiday {
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--soft);
+  border: 1px solid var(--soft-border);
+  margin-bottom: 12px;
+}
+
+.nh-label {
+  display: block;
+  font-size: 11px;
+  color: var(--sub);
+  margin-bottom: 4px;
+}
+
+.nh-main {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.nh-name {
+  font-size: 18px;
+  font-weight: bold;
+  color: var(--ink);
+}
+
+.nh-days b {
+  font-size: 28px;
+  line-height: 1;
+  color: var(--num);
+}
+
+.nh-days span {
+  margin-left: 3px;
+  font-size: 12px;
+  color: var(--sub);
+}
+
+.festival-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.festival-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 5px 8px;
+  border-radius: 10px;
+  font-size: 13px;
+  background: var(--soft);
+}
+
+.fes-name {
+  color: var(--ink);
+  font-weight: bold;
+}
+
+.fes-days {
+  color: var(--sub);
+  font-size: 12px;
+}
+
+.fes-days b {
+  color: var(--num);
+  font-size: 14px;
+  font-family: var(--mono);
+}
+
+/* Bilibili Hotwords */
+.bili-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.bili-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.rank-badge {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: bold;
+  font-family: var(--mono);
+  flex-shrink: 0;
+}
+
+.rank-1 {
+  background: linear-gradient(135deg, #ffd166, #f59e0b);
+  color: #fff;
+}
+
+.rank-2 {
+  background: linear-gradient(135deg, #cbd5e1, #94a3b8);
+  color: #fff;
+}
+
+.rank-3 {
+  background: linear-gradient(135deg, #e7a977, #c27848);
+  color: #fff;
+}
+
+.rank-other {
+  background: var(--pill-bg);
+  border: 1px solid var(--pill-border);
+  color: var(--pill-ink);
+}
+
+.bili-title {
+  font-size: 13px;
+  color: var(--ink);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  /* width: 450px; */
 }
 
-ul {
-  list-style-position: inside; /* 将项目符号放在内容内部 */
-  /* width: 450px; */
+/* Anime Grid */
+.anime-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
 }
 
-li::marker {
-  display: inline-block; /* 确保项目符号可见 */
+.anime-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.anime-cover {
+  width: 100%;
+  height: 194px;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--cover-bg);
+  border: 1px solid var(--soft-border);
+  box-shadow: var(--cover-shadow);
+  box-sizing: border-box;
+}
+
+.anime-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.anime-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px;
+  box-sizing: border-box;
+  text-align: center;
+}
+
+.ph-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-family: var(--mono);
+  background: var(--pill-bg);
+  border: 1px solid var(--pill-border);
+  color: var(--pill-ink);
+}
+
+.ph-title {
+  font-size: 13px;
+  color: var(--sub);
+  line-height: 1.35;
+}
+
+.anime-name {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--ink);
+  text-align: center;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 32px;
+}
+
+/* 60S & IT News Lists */
+.news-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.news-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.news-row:first-child {
+  padding-top: 2px;
+}
+
+.news-row:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.news-idx {
+  flex-shrink: 0;
+  min-width: 24px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: bold;
+  font-family: var(--mono);
+  background: var(--pill-bg);
+  border: 1px solid var(--pill-border);
+  color: var(--pill-ink);
+  box-sizing: border-box;
+  margin-top: 1px;
+}
+
+.news-idx.is-it {
+  background: var(--it-pill-bg);
+  border-color: var(--it-pill-border);
+  color: var(--it-pill-ink);
+}
+
+.news-text {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+
+.news-text.is-clamp {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Hitokoto Quote Card */
+.quote-box {
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--soft);
+  border: 1px solid var(--soft-border);
+  border-left: 4px solid #f06292;
+}
+
+.quote-text {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--ink);
+}
+
+.quote-from {
+  margin: 6px 0 0;
+  text-align: right;
+  font-size: 12px;
+  color: var(--sub);
 }

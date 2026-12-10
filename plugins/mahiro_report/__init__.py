@@ -1,18 +1,16 @@
-from datetime import datetime
-
 from nonebot.adapters import Bot
 from nonebot.permission import SUPERUSER
 from nonebot.plugin import PluginMetadata
 from nonebot_plugin_alconna import Alconna, Arparma, on_alconna
 from nonebot_plugin_apscheduler import scheduler
 from nonebot_plugin_session import EventSession
+
 from zhenxun.configs.utils import Command, PluginExtraData, RegisterConfig, Task
 from zhenxun.services.log import logger
 from zhenxun.utils.common_utils import CommonUtils
 from zhenxun.utils.message import MessageUtils
 from zhenxun.utils.platform import broadcast_group
 
-from .config import REPORT_PATH
 from .data_source import Report
 
 __plugin_meta__ = PluginMetadata(
@@ -24,7 +22,7 @@ __plugin_meta__ = PluginMetadata(
     """.strip(),
     extra=PluginExtraData(
         author="HibiKier",
-        version="0.9",
+        version="1.0",
         superuser_help="""重置真寻日报""",
         commands=[Command(command="真寻日报")],
         tasks=[Task(module="mahiro_report", name="真寻日报")],
@@ -56,9 +54,7 @@ _reset_matcher = on_alconna(
 
 @_reset_matcher.handle()
 async def _(session: EventSession, arparma: Arparma):
-    file = REPORT_PATH / f"{datetime.now().date()}.png"
-    if file.exists():
-        file.unlink()
+    if Report.reset_today_cache():
         logger.info("重置真寻日报", arparma.header_result, session=session)
     await MessageUtils.build_message("真寻日报已重置!").send()
 

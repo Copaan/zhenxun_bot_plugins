@@ -1,88 +1,198 @@
-<!DOCTYPE html>
-<html>
+{% extends 'partials/_base.html' %}
 
-<head>
-    <meta charset="utf-8">
-    <title>Test</title>
-    <link rel="stylesheet" href="main.css">
-</head>
+{% block title %}真寻日报{% endblock %}
 
-<body>
-    <div class="wrapper">
-        <div class="main">
-            <div class="top-border">
-                <div class="zx-img">
-                    <img src="./res/image/1.no-bg.png" alt="ZhenXun" class="zx-img">
+{% block page_styles %}
+<style>
+    {% if data.font_fangtang_uri %}
+    @font-face {
+        font-family: "SSFangTangTi";
+        src: url("{{ data.font_fangtang_uri }}");
+        font-display: swap;
+    }
+    {% endif %}
+    {% include './main.css' %}
+</style>
+{% endblock %}
+
+{% block body_content %}
+{% if data.night %}
+{% set figures = [
+    'night/149001105.webp',
+    'night/123430532.webp',
+    'night/131520918-0.webp',
+    'night/127657930.webp',
+    'night/127579503.webp',
+    'night/145931793.webp'
+] %}
+<style>html, body { background: #15131c; }</style>
+{% else %}
+{% set figures = [
+    'day/114293683.webp',
+    'day/126833712.webp',
+    'day/127277055.webp',
+    'day/128290410.webp',
+    'day/130444369.webp',
+    'day/131520918-1.webp',
+    'day/132127627.webp',
+    'day/133934441.webp',
+    'day/138494183.webp',
+    'day/139187245.webp',
+    'day/140184320.webp',
+    'day/145120555.webp',
+    'day/147438979.webp',
+    'day/150992028.webp',
+    'day/151004717.webp',
+    'day/151224709.webp'
+] %}
+<style>html, body { background: #fdeef3; }</style>
+{% endif %}
+{% set figure = asset('ui/mahiro/' ~ (figures | random)) %}
+
+<div class="page{% if data.night %} night{% endif %}{% if figure %} with-figure{% endif %}">
+    <div class="container">
+        <header class="hero">
+            <div class="hero-main">
+                <p class="kicker">MAHIRO NEWS · 每日精选</p>
+                <h1 class="brand-title">真寻日报</h1>
+                <div class="chips">
+                    <span>{{ data.date }} 星期{{ data.week }}</span>
+                    <span>农历 {{ data.zh_date }}</span>
                 </div>
-                <div class="top-title">
-                    <p class="zx-title">真寻日报</p>
-                    <p class="zx-tip">MAHIRO NEWS</p>
-                </div>
-                <div class="top-date">
-                    <p class="top-date-week">{{data.week}}</p>
-                    <p class="top-date-date">{{data.date}}</p>
-                    <p class="top-date-cn">{{data.zh_date}}</p>
-                </div>
-            </div>
-            <div class="one-border">
-                <div class="moyu-border">
-                    <div class="moyu-title"><img src="./res/icon/fish.png" class="title-img">摸鱼日历</div>
-                    {% for fes in data.data_festival %}
-                    <p class="moyu-inner">距离<span class="moyu-day-name">{{fes[1]}}</span>还剩<span
-                            class="moyu-day">{{fes[0]}}</span>天
-                    </p>
-                    {% endfor %}
-                </div>
-                <div class="bili-border">
-                    <div class="moyu-title" style="left: 128px;"><img src="./res/icon/bilibili.png"
-                            class="title-img">B站热点</div>
-                    {% for s in data.data_bili %}
-                    <p class="bili-text"><span class="hot-text">热</span>{{s}}</p>
-                    {% endfor %}
-                </div>
-            </div>
-            <div class="two-border">
-                <div class="moyu-title" style="left: -3px;"><img src="./res/icon/bgm.png" class="title-img">今日新番</div>
-                <div class="two-border-border">
-                    {% for s in data.data_anime %}
-                    <div class="anime-border">
-                        <img src="{{s[1]}}" class="anime-img">
-                        <p class="anime-text">{{s[0]}}</p>
+                <div class="stats">
+                    {% for st in data.stats %}
+                    <div class="stat-box">
+                        <b>{{ st.num }}</b>
+                        <span>{{ st.label }}</span>
                     </div>
                     {% endfor %}
                 </div>
             </div>
-            <div class="three-border">
-                <div class="moyu-title" style="left: -3px;"><img src="./res/icon/60.png" class="title-img">60S读世界</div>
-                <ul style="line-height: 30px; line-height: 25px; margin-left: -25px;">
-                    {% for s in data.data_six %}
-                    {% if data.full_show %}
-                    <li class="full-show-text">{{s}}</li>
-                    {% else %}
-                    <li class="normal-text">{{s}}</li>
-                    {% endif %}
-                    {% endfor %}
-                </ul>
-            </div>
-            <div class="four-border">
-                <div class="moyu-title" style="left: -3px;"><img src="./res/icon/it.png" class="title-img">IT资讯</div>
-                <ul style="line-height: 30px; line-height: 25px; margin-left: -25px;">
-                    {% for s in data.data_it %}
-                    {% if data.full_show %}
-                    <li class="full-show-text">{{s}}</li>
-                    {% else %}
-                    <li class="normal-text">{{s}}</li>
-                    {% endif %}
-                    {% endfor %}
-                </ul>
-            </div>
-            <div class="five-border">
-                <div class="moyu-title" style="left: -3px;"><img src="./res/icon/hitokoto.png" class="title-img">今日一言
-                </div>
-                <p style="margin-top: 5px;margin-bottom: 5px;">“{{data.data_hitokoto}}”</p>
-            </div>
-        </div>
-    </div>
-</body>
+            {% if figure %}
+            <img class="figure" src="{{ figure }}" alt="">
+            {% endif %}
+        </header>
 
-</html>
+        <section class="top-grid">
+            <article class="card card-moyu">
+                <div class="sec-head">
+                    <span class="glow-dot"></span>
+                    {% if data.icons.fish %}<img class="sec-icon" src="{{ data.icons.fish }}" alt="">{% endif %}
+                    <h2>摸鱼日历</h2>
+                </div>
+                {% if data.next_festival %}
+                <div class="next-holiday">
+                    <span class="nh-label">下一个假期</span>
+                    <div class="nh-main">
+                        <span class="nh-name">{{ data.next_festival.name }}</span>
+                        <div class="nh-days"><b>{{ data.next_festival.days }}</b><span>天</span></div>
+                    </div>
+                </div>
+                {% endif %}
+                <div class="festival-list">
+                    {% for fes in data.other_festivals %}
+                    <div class="festival-row">
+                        <span class="fes-name">{{ fes.name }}</span>
+                        <span class="fes-days">剩 <b>{{ fes.days }}</b> 天</span>
+                    </div>
+                    {% endfor %}
+                </div>
+            </article>
+
+            <article class="card card-bili">
+                <div class="sec-head">
+                    <span class="glow-dot"></span>
+                    {% if data.icons.bilibili %}<img class="sec-icon" src="{{ data.icons.bilibili }}" alt="">{% endif %}
+                    <h2>B站热点</h2>
+                    <span class="count-pill">TOP {{ data.bili_items | length }}</span>
+                </div>
+                <div class="bili-list">
+                    {% for item in data.bili_items %}
+                    <div class="bili-row">
+                        <span class="rank-badge rank-{{ loop.index if loop.index <= 3 else 'other' }}">{{ loop.index }}</span>
+                        <span class="bili-title">{{ item }}</span>
+                    </div>
+                    {% endfor %}
+                </div>
+            </article>
+        </section>
+
+        <article class="card card-anime">
+            <div class="sec-head">
+                <span class="glow-dot"></span>
+                {% if data.icons.bgm %}<img class="sec-icon" src="{{ data.icons.bgm }}" alt="">{% endif %}
+                <h2>今日新番</h2>
+                <span class="count-pill">星期{{ data.week }} · {{ data.anime_items | length }} 部</span>
+            </div>
+            <div class="anime-grid">
+                {% for anime in data.anime_items %}
+                <div class="anime-card">
+                    <div class="anime-cover">
+                        {% if anime.image %}
+                        <img class="anime-img" src="{{ anime.image }}" alt="">
+                        {% else %}
+                        <div class="anime-placeholder">
+                            <span class="ph-tag">BGM</span>
+                            <span class="ph-title">{{ anime.title[:6] }}</span>
+                        </div>
+                        {% endif %}
+                    </div>
+                    <p class="anime-name">{{ anime.title }}</p>
+                </div>
+                {% endfor %}
+            </div>
+        </article>
+
+        <article class="card card-news">
+            <div class="sec-head">
+                <span class="glow-dot"></span>
+                {% if data.icons.six %}<img class="sec-icon" src="{{ data.icons.six }}" alt="">{% endif %}
+                <h2>60S读世界</h2>
+                <span class="count-pill">{{ data.six_items | length }} 条</span>
+            </div>
+            <div class="news-list">
+                {% for item in data.six_items %}
+                <div class="news-row">
+                    <span class="news-idx">{{ "%02d" | format(loop.index) }}</span>
+                    <p class="news-text{% if not data.full_show %} is-clamp{% endif %}">{{ item }}</p>
+                </div>
+                {% endfor %}
+            </div>
+        </article>
+
+        <article class="card card-it">
+            <div class="sec-head">
+                <span class="glow-dot"></span>
+                {% if data.icons.it %}<img class="sec-icon" src="{{ data.icons.it }}" alt="">{% endif %}
+                <h2>IT资讯</h2>
+                <span class="count-pill">{{ data.it_items | length }} 条</span>
+            </div>
+            <div class="news-list">
+                {% for item in data.it_items %}
+                <div class="news-row">
+                    <span class="news-idx is-it">{{ "%02d" | format(loop.index) }}</span>
+                    <p class="news-text{% if not data.full_show %} is-clamp{% endif %}">{{ item }}</p>
+                </div>
+                {% endfor %}
+            </div>
+        </article>
+
+        <article class="card card-quote">
+            <div class="sec-head">
+                <span class="glow-dot"></span>
+                {% if data.icons.hitokoto %}<img class="sec-icon" src="{{ data.icons.hitokoto }}" alt="">{% endif %}
+                <h2>今日一言</h2>
+            </div>
+            <div class="quote-box">
+                <p class="quote-text">“{{ data.hitokoto }}”</p>
+                {% if data.hitokoto_from %}
+                <p class="quote-from">—— {{ data.hitokoto_from }}</p>
+                {% endif %}
+            </div>
+        </article>
+    </div>
+    {% include 'partials/_footer.html' %}
+</div>
+{% endblock %}
+
+{% block footer %}{% endblock %}
