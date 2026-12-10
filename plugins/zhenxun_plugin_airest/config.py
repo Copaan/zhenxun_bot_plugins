@@ -58,15 +58,6 @@ def get_cache_ttl() -> int:
         return 300
 
 
-def get_recent_window() -> int:
-    """获取用于推算近期节奏的历史样本间隔数"""
-    value = Config.get_config(CONFIG_MODULE, "RECENT_WINDOW", 8)
-    try:
-        return max(3, min(20, int(value)))
-    except (ValueError, TypeError):
-        return 8
-
-
 def get_custom_figure_dir() -> Path | None:
     """获取自定义立绘目录（可选，空则使用真寻内置 mahiro 立绘）"""
     raw = Config.get_config(CONFIG_MODULE, "CUSTOM_FIGURE_DIR", None)

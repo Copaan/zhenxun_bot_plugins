@@ -17,7 +17,9 @@ from .config import CONFIG_MODULE, TASK_MODULE, TASK_NAME, get_push_time
 
 __plugin_meta__ = PluginMetadata(
     name="AI重置推送",
-    description="每日追踪并推送 GPT / Claude / Antigravity 官方额度重置动态与节奏推算",
+    description=(
+        "每日追踪并推送 GPT / Claude / Antigravity 额度周期、预告重置与重置卡有效期"
+    ),
     usage="""
     被动推送：
         开启 AI重置推送 / 关闭 AI重置推送
@@ -29,7 +31,7 @@ __plugin_meta__ = PluginMetadata(
     """.strip(),
     extra=PluginExtraData(
         author="zhenxun",
-        version="0.1.1",
+        version="0.1.2",
         menu_type="订阅",
         commands=[
             Command(command="ai重置"),
@@ -77,14 +79,6 @@ __plugin_meta__ = PluginMetadata(
                 value=300,
                 help="手动查询时的内存缓存有效期（秒），定时推送固定强制刷新",
                 default_value=300,
-                type=int,
-            ),
-            RegisterConfig(
-                module=CONFIG_MODULE,
-                key="RECENT_WINDOW",
-                value=8,
-                help="推算近期重置节奏时参考的最近间隔样本数",
-                default_value=8,
                 type=int,
             ),
             RegisterConfig(

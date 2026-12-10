@@ -55,7 +55,7 @@
                 </div>
                 <div class="stats">
                     {% for st in data.stats %}
-                    <div class="stat-box">
+                    <div class="stat-box{% if st.highlight %} is-hi{% endif %}">
                         <b>{{ st.num }}</b>
                         <span>{{ st.label }}</span>
                     </div>
@@ -69,93 +69,95 @@
 
         <section class="cards">
             {% for card in data.cards %}
-            <article class="card status-{{ card.status_key }}">
+            <article class="card st-card-{{ card.status_key }}">
                 <div class="card-head">
-                    <div class="brand">
-                        <div class="title-row">
-                            <span class="glow-dot"></span>
-                            <h2>{{ card.name }}</h2>
-                            <span class="provider-tag">{{ card.badge }}</span>
-                            <span class="status-pill st-{{ card.status_key }}">
-                                <i class="st-dot"></i>{{ card.status_label }}
-                            </span>
-                        </div>
-                        <p class="subtitle">
-                            {{ card.product }} · 追踪 {{ card.handle }}
-                            {% if card.latest_scope %} · 范围：{{ card.latest_scope }}{% endif %}
-                        </p>
+                    <div class="brand-row">
+                        <span class="glow-dot"></span>
+                        <h2>{{ card.name }}</h2>
+                        <span class="provider-tag">{{ card.badge }}</span>
+                        <span class="status-pill st-{{ card.status_key }}">
+                            <i class="st-dot"></i>{{ card.status_label }}
+                        </span>
                     </div>
-                    <div class="elapsed">
-                        <div class="elapsed-num">
-                            <b>{{ card.days_since_num }}</b><span>{{ card.days_since_unit }}</span>
+                    <div class="countdown">
+                        <div class="countdown-num{% if card.metric_is_text %} is-text{% endif %}">
+                            <b>{{ card.metric_num }}</b>{% if card.metric_unit %}<span>{{ card.metric_unit }}</span>{% endif %}
                         </div>
-                        <p class="elapsed-sub">
-                            上次 {{ card.last_reset_time }}{% if card.last_reset_type %} · {{ card.last_reset_type }}{% endif %}
-                        </p>
+                        <p class="countdown-sub">{{ card.metric_sub }}</p>
                     </div>
                 </div>
 
                 {% if card.has_error %}
-                <div class="error-box">
-                    数据拉取失败：{{ card.error_text }}（稍后将自动重试）
+                <div class="hint-bar is-error">
+                    <span class="hint-dot"></span>
+                    <span>数据拉取失败：{{ card.error_text }}</span>
                 </div>
                 {% else %}
-                {% if card.alert_banner %}
-                <div class="notice-banner notice-alert">
-                    <span class="notice-tag">动态提醒</span>
-                    <span class="notice-text">{{ card.alert_banner }}</span>
-                </div>
-                {% endif %}
+                    {% if card.has_timeline %}
+                    <div class="cycle-box{% if card.is_stale %} is-stale{% endif %}{% if card.is_multi %} is-multi{% endif %}">
+                        <div class="cycle-head">
+                            <span class="cycle-label">{{ card.cycle_label }}</span>
+                            <span class="cycle-sub">{{ card.cycle_sub }}</span>
+                        </div>
 
-                {% if card.usable_until_badge %}
-                <div class="notice-banner notice-offer">
-                    <span class="notice-tag">赠券时效</span>
-                    <span class="notice-text">{{ card.usable_until_badge }}</span>
-                </div>
-                {% endif %}
+                        <div class="timeline-track">
+                            {% for seg in card.timeline_segments %}
+                            <div class="tl-seg seg-{{ seg.kind }}" style="width: {{ seg.width_pct }}%">
+                                {% if seg.is_current %}
+                                <div class="tl-fill" style="width: {{ seg.fill_pct }}%"></div>
+                                <span class="tl-now-dot" style="left: {{ seg.fill_pct }}%"></span>
+                                {% endif %}
+                                {% if seg.show_day_ticks %}
+                                <div class="day-notches">
+                                    <span></span><span></span><span></span><span></span><span></span><span></span>
+                                </div>
+                                {% endif %}
+                            </div>
+                            {% endfor %}
+                        </div>
 
-                <div class="forecast-block">
-                    <div class="forecast-head">
-                        <span class="forecast-headline">{{ card.prediction_headline }}</span>
-                        <span class="forecast-window">{{ card.prediction_window }}</span>
+                        <div class="tick-rail{% if card.is_multi %} is-multi{% endif %}">
+                            {% for tick in card.timeline_ticks %}
+                            <div class="tick-item align-{{ tick.align }} kind-{{ tick.kind }}" style="left: {{ tick.pos_pct }}%">
+                                <i class="tick-mark"></i>
+                                {% if card.is_multi %}
+                                <span class="tick-top">
+                                    <b>{{ tick.date }}</b>{% if tick.tag %}<em class="tick-badge">{{ tick.tag }}</em>{% endif %}
+                                </span>
+                                <span class="tick-bottom">{{ tick.time }}</span>
+                                {% else %}
+                                <span class="tick-single">{{ tick.full }}</span>
+                                {% endif %}
+                            </div>
+                            {% endfor %}
+                        </div>
                     </div>
-                    <div class="progress-track">
-                        <div class="progress-fill st-{{ card.status_key }}" style="width: {{ card.progress }}%"></div>
+                    {% endif %}
+
+                    {% if card.stale_hint %}
+                    <div class="hint-bar">
+                        <span class="hint-dot"></span>
+                        <span>{{ card.stale_hint }}</span>
                     </div>
-                </div>
+                    {% endif %}
 
-                <div class="metrics">
-                    {% for m in card.metrics %}
-                    <div class="metric-box">
-                        <span class="m-label">{{ m.label }}</span>
-                        <b class="m-val">{{ m.value }}</b>
-                    </div>
-                    {% endfor %}
-                </div>
-
-                {% if card.latest_summary %}
-                <div class="quote-box">
-                    <span class="quote-label">最新记录</span>
-                    <p class="quote-text">{{ card.latest_summary }}</p>
-                </div>
-                {% endif %}
-
-                <div class="card-foot">
-                    <div class="timeline-strip">
-                        <span class="strip-label">近期节奏</span>
-                        {% for item in card.recent_items %}
-                        <span class="day-pill{% if item.type_key == 'banked' %} banked{% endif %}">
-                            {{ item.date }}{% if item.type_key == 'banked' %}<em>券</em>{% endif %}
-                        </span>
-                        {% if item.gap and not loop.last %}
-                        <span class="gap-tag">{{ item.gap }}</span>
+                    {% if card.fallback_notice or card.active_cards %}
+                    <div class="notices">
+                        {% if card.fallback_notice %}
+                        <div class="notice-row is-{{ card.fallback_notice.kind }}">
+                            <span class="notice-tag">{{ card.fallback_notice.tag }}</span>
+                            <span class="notice-main">{{ card.fallback_notice.text }}</span>
+                        </div>
                         {% endif %}
+                        {% for item in card.active_cards %}
+                        <div class="notice-row {% if item.urgent %}is-urgent{% elif item.undated %}is-soft{% else %}is-card{% endif %}">
+                            <span class="notice-tag">{{ item.tag }}</span>
+                            <span class="notice-main">{% if item.name != item.tag %}{{ item.name }} · {% endif %}{{ item.deadline_text }}</span>
+                            <span class="notice-badge">{{ item.left_text }}</span>
+                        </div>
                         {% endfor %}
                     </div>
-                    <span class="source-tag">
-                        源：{{ card.source_name }}{% if card.from_cache %}（缓存）{% endif %}
-                    </span>
-                </div>
+                    {% endif %}
                 {% endif %}
             </article>
             {% endfor %}

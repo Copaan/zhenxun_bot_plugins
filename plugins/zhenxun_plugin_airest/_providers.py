@@ -344,12 +344,44 @@ async def _fetch_gpt(
     )
 
 
+def _merge_claude_offers(events: list[ResetEvent], status_data: dict[str, Any]) -> None:
+    """将 clauderesets.com 的重置卡截止日期补充到聚合源事件中"""
+    offers = status_data.get("reset_offers") or []
+    if not isinstance(offers, list):
+        return
+    for item in offers:
+        if not isinstance(item, dict):
+            continue
+        reset_offer = item.get("reset_offer") or {}
+        expires_on = reset_offer.get("expires_on")
+        if not expires_on or not isinstance(expires_on, str):
+            continue
+        title = str(item.get("title") or "")
+        audience_stmt = str((item.get("audience") or {}).get("statement") or "")
+        lower_meta = f"{title} {audience_stmt}".lower()
+        if "waitlist" in lower_meta or "preview" in lower_meta:
+            continue
+        announced = str(item.get("announced_at") or item.get("announced_on") or "")
+        utc_day = str(item.get("utc_day") or announced[:10])
+        if not utc_day:
+            continue
+        expiry_iso = (
+            expires_on if "T" in expires_on else f"{expires_on.strip()}T23:59:59Z"
+        )
+        for ev in events:
+            if ev.reset_type != "banked":
+                continue
+            if ev.announced_at[:10] == utc_day and not ev.usable_until:
+                ev.usable_until = expiry_iso
+                break
+
+
 async def _fetch_claude(
     client: httpx.AsyncClient,
     agg_payload: dict[str, Any] | None,
     fetched_at: str,
 ) -> ProviderRawData:
-    # 可选拉取 clauderesets.com 状态（短超时，用于补充预告/观察信号或作备源）
+    # 可选拉取 clauderesets.com 状态（短超时，用于补充预告/观察信号或重置卡截止日）
     status_data: dict[str, Any] | None = None
     try:
         status_json = await _get_json(client, CLAUDE_STATUS_URL, timeout=6.0)
@@ -373,6 +405,7 @@ async def _fetch_claude(
             if status_data:
                 raw.scheduled_reset = status_data.get("announced_reset")
                 raw.active_watch = status_data.get("active_watch")
+                _merge_claude_offers(raw.events, status_data)
             return raw
         except Exception as e:
             logger.warning(
@@ -395,9 +428,20 @@ async def _fetch_claude(
             announced = item.get("announced_at") or item.get("announced_on")
             if not announced:
                 continue
-            scope_parts = []
-            if item.get("plans"):
-                scope_parts.append("/".join(str(p) for p in item["plans"]))
+            title = str(item.get("title") or "")
+            audience = item.get("audience") or {}
+            audience_stmt = str(audience.get("statement") or "")
+            lower_meta = f"{title} {audience_stmt}".lower()
+            if "waitlist" in lower_meta or "preview" in lower_meta:
+                continue
+            plans = item.get("plans") or audience.get("plans") or []
+            scope_parts = ["/".join(str(p) for p in plans)] if plans else []
+            expires_on = (item.get("reset_offer") or {}).get("expires_on")
+            usable_until = (
+                (expires_on if "T" in expires_on else f"{expires_on.strip()}T23:59:59Z")
+                if isinstance(expires_on, str) and expires_on.strip()
+                else None
+            )
             events.append(
                 ResetEvent(
                     event_id=str(item.get("id") or announced),
@@ -405,8 +449,9 @@ async def _fetch_claude(
                     reset_type=_normalize_reset_type(item.get("kind")),
                     author="@ClaudeDevs",
                     scope=" · ".join(scope_parts),
-                    summary=_clean_text(item.get("title") or item.get("summary")),
+                    summary=_clean_text(title or item.get("summary")),
                     source_url=str(item.get("source_url") or ""),
+                    usable_until=usable_until,
                 )
             )
         sorted_events = _dedupe_and_sort_events(events)
@@ -601,8 +646,13 @@ def load_cached_providers() -> dict[str, ProviderRawData]:
     try:
         payload = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
         result: dict[str, ProviderRawData] = {}
+        valid_fields = set(ResetEvent.__dataclass_fields__)
         for key, item in (payload.get("providers") or {}).items():
-            events = [ResetEvent(**ev) for ev in item.get("events") or []]
+            events = [
+                ResetEvent(**{k: v for k, v in ev.items() if k in valid_fields})
+                for ev in item.get("events") or []
+                if isinstance(ev, dict)
+            ]
             raw = ProviderRawData(
                 key=item["key"],
                 name=item["name"],

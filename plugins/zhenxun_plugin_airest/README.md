@@ -1,6 +1,6 @@
 # zhenxun_plugin_airest
 
-绪山真寻 Bot（Zhenxun Bot）被动推送插件：每日自动追踪并推送 **GPT / Codex**、**Claude**、**Antigravity** 三家官方公开额度重置动态，结合历史重置间隔推算近期窗口与等待进度，以真寻风格（支持昼夜自动切换）卡片图片发出。
+绪山真寻 Bot（Zhenxun Bot）被动推送插件：每日自动追踪并推送 **GPT / Codex**、**Claude**、**Antigravity** 三家 7 天额度周期、预告重置与重置卡有效期，以真寻风格（支持昼夜自动切换）卡片图片发出。
 
 ## 安装方式
 
@@ -41,5 +41,4 @@
 | `REQUEST_TIMEOUT` | `10` | 接口请求超时（秒） |
 | `PROXY` | `null` | 单独代理地址；留空继承真寻 `SYSTEM_PROXY` |
 | `CACHE_TTL` | `300` | 手动查询内存缓存有效期（秒） |
-| `RECENT_WINDOW` | `8` | 推算近期重置节奏时参考的最近间隔数 |
 | `CUSTOM_FIGURE_DIR` | `null` | 自定义立绘目录（支持 `day`/`night` 子目录；留空默认使用内置 `ui/mahiro` 昼夜立绘） |
