@@ -1,13 +1,15 @@
 from tortoise import fields
+
 from zhenxun.services.db_context import Model
-from zhenxun.services.log import logger
 
 
 class BiliSub(Model):
+    """来源主表。保留 1.x 的原始设置和进度列供升级读取。"""
+
     id = fields.IntField(pk=True, generated=True, auto_increment=True)
     """数据库自增ID，用于删除和配置"""
     uid = fields.BigIntField(unique=True)
-    """B站用户UID"""
+    """正数为用户 UID，负数为番剧季编号的相反数"""
     room_id = fields.BigIntField(null=True, unique=True)
     """B站直播间ID"""
     uname = fields.CharField(255, null=True)
@@ -40,6 +42,8 @@ class BiliSub(Model):
 
 
 class BiliSubTarget(Model):
+    """只在首次导入时读取的 1.x 会话关系。"""
+
     id = fields.IntField(pk=True, generated=True, auto_increment=True)
     """自增ID"""
     subscription = fields.ForeignKeyField("models.BiliSub", related_name="targets")
@@ -52,14 +56,104 @@ class BiliSubTarget(Model):
         table_description = "B站订阅关系表"
         unique_together = ("subscription", "target_id")
 
-    @classmethod
-    async def clean_orphaned_subs(cls):
-        """清理没有任何目标订阅的BiliSub记录"""
-        all_sub_ids = await BiliSub.all().values_list("id", flat=True)
-        active_sub_ids = (
-            await cls.all().distinct().values_list("subscription_id", flat=True)
-        )
-        orphaned_ids = set(all_sub_ids) - set(active_sub_ids)
-        if orphaned_ids:
-            deleted_count = await BiliSub.filter(id__in=list(orphaned_ids)).delete()
-            logger.info(f"清理了 {deleted_count} 个孤立的B站订阅记录。")
+
+class BiliBinding(Model):
+    """订阅目标。历史目标缺少账号，在认领前不参加采集和投递。"""
+
+    id = fields.IntField(pk=True)
+    source_id = fields.IntField(index=True)
+    target = fields.CharField(128)
+    generation = fields.CharField(32, unique=True)
+    revision = fields.IntField(default=1)
+    since = fields.BigIntField()
+    options = fields.JSONField(default=dict)
+    pending = fields.BooleanField(default=False)
+
+    class Meta(Model.Meta):
+        table = "bilisub_binding"
+        unique_together = (("source_id", "target"),)
+
+
+class BiliCursor(Model):
+    """每个来源独立维护已核实边界和中途分页草稿。0 号来源为账号级任务。"""
+
+    id = fields.IntField(pk=True)
+    source_id = fields.IntField()
+    channel = fields.CharField(32)
+    identity = fields.CharField(64, default="")
+    revision = fields.IntField(default=0)
+    started = fields.BigIntField(default=0)
+    checked = fields.BigIntField(default=0)
+    verified = fields.BigIntField(default=0)
+    due = fields.BigIntField(default=0)
+    failures = fields.IntField(default=0)
+    state = fields.CharField(48, default="initial")
+    anchors = fields.JSONField(default=list)
+    pins = fields.JSONField(default=list)
+    draft = fields.JSONField(default=dict)
+
+    class Meta(Model.Meta):
+        table = "bilisub_cursor"
+        unique_together = (("source_id", "channel"),)
+        indexes = (("channel", "due"),)
+
+
+class BiliHint(Model):
+    """尚未核对发布时间的 App 线索，单条详情失败不阻塞其他动态。"""
+
+    id = fields.IntField(pk=True)
+    source_id = fields.IntField()
+    marker = fields.CharField(64)
+    key = fields.CharField(96)
+    identity = fields.CharField(64)
+    started = fields.BigIntField()
+    due = fields.BigIntField(default=0)
+    failures = fields.IntField(default=0)
+    reason = fields.CharField(48, default="")
+
+    class Meta(Model.Meta):
+        table = "bilisub_hint"
+        unique_together = (("source_id", "marker", "identity"),)
+        indexes = (("identity", "due"),)
+
+
+class BiliEvent(Model):
+    """已确认的内容身份。投稿列表和同作者的直接投稿动态共用一条事件。"""
+
+    id = fields.IntField(pk=True)
+    source_id = fields.IntField()
+    key = fields.CharField(96)
+    kind = fields.CharField(16)
+    published = fields.BigIntField()
+    discovered = fields.BigIntField()
+    baseline = fields.BooleanField(default=False)
+    payload = fields.JSONField(default=dict)
+
+    class Meta(Model.Meta):
+        table = "bilisub_event"
+        unique_together = (("source_id", "key"),)
+        indexes = (("source_id", "kind", "published"),)
+
+
+class BiliDelivery(Model):
+    """按绑定代次隔离的投递。手动补发使用单独的业务批号。"""
+
+    id = fields.IntField(pk=True)
+    event_id = fields.IntField(index=True)
+    binding_id = fields.IntField(index=True)
+    generation = fields.CharField(32)
+    replay = fields.CharField(32, default="")
+    operator = fields.CharField(64, default="")
+    target = fields.CharField(128)
+    state = fields.CharField(24, default="queued")
+    reason = fields.CharField(64, default="")
+    attempts = fields.IntField(default=0)
+    due = fields.BigIntField(default=0)
+    updated = fields.BigIntField()
+    owner = fields.CharField(32, default="")
+    receipt = fields.CharField(64, default="")
+
+    class Meta(Model.Meta):
+        table = "bilisub_delivery"
+        unique_together = (("event_id", "generation", "replay"),)
+        indexes = (("state", "due"),)

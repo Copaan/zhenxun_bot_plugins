@@ -19,7 +19,7 @@
 | 插件名称 | 简介 |
 | :---: | :---|
 |[AI](https://github.com/zhenxun-org/zhenxun_bot_plugins/tree/main/plugins/ai) | 青云客AI，还有重复说相同的话检测，与小真寻普普通通的对话吧 |
-|[B站订阅](https://github.com/zhenxun-org/zhenxun_bot_plugins/tree/main/plugins/bilibili_sub)|非常便利的B站订阅通知，包括直播间，个人用户动态，番剧更新等|
+|[B站订阅](https://github.com/zhenxun-org/zhenxun_bot_plugins/tree/main/plugins/bilibili_sub)|添加、查看、删除订阅，支持链接识别、动态、投稿、开播和番剧更新，WebUI 批量管理与投递核验|
 |[敏感词警察](https://github.com/zhenxun-org/zhenxun_bot_plugins/tree/main/plugins/black_word)|对小真寻进行辱骂会遭到严厉的惩罚，惩罚等级随次数而增加|
 |[磁力搜索](https://github.com/zhenxun-org/zhenxun_bot_plugins/tree/main/plugins/bt)|懂的都懂|
 |[联系管理员](https://github.com/zhenxun-org/zhenxun_bot_plugins/tree/main/plugins/dialogue)|跨越空间与时间跟超级用户对话|

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+<style>
+* { box-sizing:border-box }
+body { margin:0; padding:22px; color:#302e4a; font:18px/1.45 "Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+       background:radial-gradient(#ffffffa6 1.6px,transparent 1.8px) 0 0/13px 13px,linear-gradient(135deg,#ffdce6,#daf1ff) }
+article { border-radius:22px; padding:24px 26px; background:#fff; box-shadow:0 5px 10px #392b4410 }
+header,footer,section,aside { display:flex; align-items:center }
+header { gap:13px; margin-bottom:22px }
+h1,h2,p { margin:0 }
+h1 { font-size:29px; letter-spacing:1px }
+h2 { display:flex; gap:8px; align-items:center; font-size:19px; color:#575573; padding:7px 0 }
+h2::before { content:""; width:6px; height:18px; border-radius:6px; background:#f47798 }
+h2.anime::before { background:#73b6f8 }
+header span,footer span { margin-left:auto; font-size:17px; color:#74728b }
+section { gap:14px; padding:15px 0; border-top:1px solid #eeedf5 }
+section + h2 { margin-top:12px }
+b { display:block; flex:none; min-width:56px; text-align:center; color:#a83358; background:#fff0f5;
+    font-size:19px; padding:6px; border-radius:10px; font-variant-numeric:tabular-nums }
+img,i { flex:none; width:56px; height:56px; border-radius:50%; background:#ffe8ee; object-fit:cover;
+        display:grid; place-content:center; color:#a83358; font:600 24px "Microsoft YaHei",sans-serif }
+.cover { height:72px; border-radius:9px; background:#e1f1ff; color:#306893 }
+div { flex:1; min-width:0 }
+strong,p { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+strong { font-size:21px }
+p { font-size:16px; color:#716f88; margin-top:3px }
+aside { flex-wrap:wrap; justify-content:flex-end; max-width:228px; gap:5px }
+em { font-style:normal; padding:4px 9px; font-size:16px; color:#316183; background:#eaf5ff; border-radius:8px }
+em.all { color:#ae325c; background:#ffebf1 }
+em.muted { color:#67667a; background:#f4f3fa }
+footer { border-top:2px dashed #eeedf5; padding-top:18px; margin-top:6px; font-size:17px; color:#67667a }
+</style>
+</head>
+<body>
+<article>
+  <header>
+    <svg viewBox="0 0 54 48" width="49" height="44" fill="none" stroke="#302e4a" stroke-width="3" stroke-linecap="round">
+      <path d="M21 13 13 4M33 13 41 4M14 40v4m26-4v4"/>
+      <rect x="3" y="12" width="48" height="30" rx="8" fill="#92d8ff"/>
+      <rect x="9" y="17" width="36" height="20" rx="5" fill="white" stroke-width="2"/>
+      <path d="M17 24v5m20-5v5m-13 0q3 5 6 0"/>
+    </svg>
+    <h1>B站订阅列表</h1><span>共 {{ total }} 条</span>
+  </header>
+  {% for group, entries in groups.items() %}
+  <h2 class="{{ 'anime' if group == '番剧' else '' }}">{{ group }}</h2>
+  {% for row in entries %}
+  <section>
+    <b>#{{ row.id }}</b>
+    {% if row.face %}<img class="{{ 'cover' if row.uid < 0 else '' }}" src="{{ row.face|e }}">
+    {% else %}<i class="{{ 'cover' if row.uid < 0 else '' }}">{{ row.name[:1]|e }}</i>{% endif %}
+    <div><strong>{{ row.name|e }}</strong><p>{{ row.note|e }}</p></div>
+    <aside>
+      {% for tag in row.tags %}
+      <em class="{{ 'all' if '@' in tag else 'muted' if tag == '已暂停' else '' }}">{{ tag|e }}</em>
+      {% endfor %}
+    </aside>
+  </section>
+  {% endfor %}
+  {% endfor %}
+  <footer>发送「删除订阅 编号」取消订阅<span>第 {{ page }} 页</span></footer>
+</article>
+</body>
+</html>

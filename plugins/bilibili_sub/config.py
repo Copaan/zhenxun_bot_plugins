@@ -1,166 +1,65 @@
-import asyncio
-import time
+from datetime import datetime
 
-try:
-    from bilibili_api import Credential
-except ImportError:
-    raise ImportError(
-        "错误：无法导入 bilibili_api 模块。\n"
-        "请确保已安装 bilibili-api-python 包，而不是 bilibili-api。\n"
-        "请使用以下命令安装：pip install bilibili-api-python"
-    )
 from zhenxun.configs.config import Config
 from zhenxun.configs.path_config import DATA_PATH
-from zhenxun.services.log import logger
+from zhenxun.configs.utils import RegisterConfig
+
+MODULE = "bilibili_sub"
+DATA_DIR = DATA_PATH / MODULE
+CACHE_DIR = DATA_PATH / "cache" / MODULE
+SETTINGS = {
+    "CHECK_TIME": (15, "个人空间、投稿和番剧的核对间隔（分钟）"),
+    "BATCH_SIZE": (8, "每轮最多处理的到期来源数，按最久未检查优先"),
+    "LIVE_INTERVAL": (120, "直播状态批量检查间隔（秒，至少 60）"),
+    "FEED_INTERVAL": (180, "Web 关注流检查间隔（秒，0 关闭）"),
+    "APP_INTERVAL": (60, "已授权 DynSpace 对照间隔（分钟，0 关闭）"),
+    "DELIVERY_LIMIT": (5, "每轮最多处理的投递条数，剩余内容留在队列"),
+    "ENABLE_AT_ALL": (False, "允许有权限的 Bot 根据各目标设置 @全体"),
+    "ENABLE_SLEEP_MODE": (True, "开启定时休眠"),
+    "SLEEP_TIME_RANGE": ("01:00-07:30", "休眠时段，使用本机时间 HH:MM-HH:MM"),
+    "COLLECT_DURING_SLEEP": (False, "休眠期间继续采集，仅暂停发送"),
+    "ENABLE_AD_FILTER": (True, "过滤含推广标记和商品卡片的动态"),
+    "ENABLE_DYNAMIC_IMAGE": (False, "在动态卡片中显示配图"),
+    "DEFAULT_UP_PUSH_TYPES": (["dynamic", "video"], "新增 UP 订阅的默认类型"),
+    "DEFAULT_LIVE_PUSH_TYPES": (["live"], "新增直播订阅的默认类型"),
+    "CACHE_TTL_DAYS": (15, "卡片素材缓存保留天数"),
+    "GROUP_BILIBILI_SUB_LEVEL": ("4", "群内管理 B 站订阅需要的权限等级"),
+}
+
+CONFIGS = [
+    RegisterConfig(
+        module=MODULE,
+        key=key,
+        value=value,
+        default_value=value,
+        help=help_text,
+        type=list[str] if isinstance(value, list) else type(value),
+    )
+    for key, (value, help_text) in SETTINGS.items()
+]
 
 
-def cookies_str_to_dict(cookies_str: str) -> dict[str, str]:
-    """将cookies字符串转换为字典"""
-    cookies = {}
-    if not cookies_str:
-        return cookies
+def setting(key: str):
+    """按当前配置读取，未注册时使用同一份默认值。"""
+    default = SETTINGS[key][0]
+    value = Config.get_config(MODULE, key, default)
+    return value if type(value) is type(default) else default
+
+
+def limit(key: str, minimum: int, maximum: int) -> int:
+    return max(minimum, min(maximum, setting(key)))
+
+
+def sleeping() -> bool:
+    """判断当前是否在休眠区间，支持跨午夜。"""
+    if not setting("ENABLE_SLEEP_MODE"):
+        return False
     try:
-        items = cookies_str.split(";")
-        for item in items:
-            if "=" not in item:
-                continue
-            item = item.strip()
-            key, value = item.split("=", 1)
-            cookies[key.strip()] = value.strip()
-    except Exception:
-        pass
-    return cookies
-
-
-MODULE_NAME = "bilibili_sub"
-MODULE_NAME_BILI = "BiliBili"
-base_config = Config.get(MODULE_NAME)
-
-HTTP_TIMEOUT = 30
-HTTP_CONNECT_TIMEOUT = 10
-
-bili_credential: Credential | None = None
-_credential_lock = asyncio.Lock()
-_credential_loaded = False
-_last_refresh_check_time = 0
-_REFRESH_CHECK_INTERVAL = 24 * 60 * 60
-
-
-async def load_credential_from_file():
-    """从配置加载 Credential"""
-    global bili_credential, _credential_loaded
-    async with _credential_lock:
-        if _credential_loaded:
-            return
-
-        try:
-            cookies_str = Config.get(MODULE_NAME_BILI).get("COOKIES", "")
-            if cookies_str:
-                cookies_dict = cookies_str_to_dict(cookies_str)
-
-                bili_credential = Credential(
-                    sessdata=cookies_dict.get("SESSDATA"),
-                    bili_jct=cookies_dict.get("bili_jct"),
-                    buvid3=cookies_dict.get("buvid3"),
-                    buvid4=cookies_dict.get("buvid4"),
-                    dedeuserid=cookies_dict.get("DedeUserID"),
-                    ac_time_value=cookies_dict.get("ac_time_value"),
-                )
-                logger.info("成功从模块变量加载 B站 Credential")
-            else:
-                logger.info("模块变量中的 Cookies 为空")
-                bili_credential = None
-        except Exception as e:
-            logger.error("加载 Credential 失败", e=e)
-            bili_credential = None
-
-        _credential_loaded = True
-
-
-async def save_credential_to_file(credential: Credential):
-    """将 Credential 保存到模块变量"""
-    global bili_credential
-    async with _credential_lock:
-        try:
-            cookies_parts = []
-            if credential.sessdata:
-                cookies_parts.append(f"SESSDATA={credential.sessdata}")
-            if credential.bili_jct:
-                cookies_parts.append(f"bili_jct={credential.bili_jct}")
-            if credential.buvid3:
-                cookies_parts.append(f"buvid3={credential.buvid3}")
-            if credential.buvid4:
-                cookies_parts.append(f"buvid4={credential.buvid4}")
-            if credential.dedeuserid:
-                cookies_parts.append(f"DedeUserID={credential.dedeuserid}")
-            if credential.ac_time_value:
-                cookies_parts.append(f"ac_time_value={credential.ac_time_value}")
-
-            cookies_str = "; ".join(cookies_parts)
-
-            Config.set_config(MODULE_NAME_BILI, "COOKIES", cookies_str, auto_save=True)
-
-            bili_credential = credential
-            logger.info("全局 bili_credential 已更新并保存到模块变量")
-        except Exception as e:
-            logger.error("保存 Credential 失败", e=e)
-
-
-async def clear_credential():
-    """清除当前的 Credential"""
-    global bili_credential
-    async with _credential_lock:
-        try:
-            Config.set_config(MODULE_NAME_BILI, "COOKIES", "", auto_save=True)
-            bili_credential = None
-            logger.info("已清除 bili_credential")
-        except Exception as e:
-            logger.error("清除 Credential 失败", e=e)
-
-
-def get_credential() -> Credential | None:
-    """获取当前的全局 Credential 对象"""
-    return bili_credential
-
-
-async def check_and_refresh_credential():
-    """检查并刷新凭证（如果需要）"""
-    global _last_refresh_check_time, bili_credential
-
-    current_time = time.time()
-    if current_time - _last_refresh_check_time < _REFRESH_CHECK_INTERVAL:
-        return
-
-    _last_refresh_check_time = current_time
-
-    if not bili_credential or not bili_credential.has_ac_time_value():
-        logger.debug("凭证不存在或没有 ac_time_value，无法刷新")
-        return
-
-    try:
-        need_refresh = await bili_credential.check_refresh()
-        if need_refresh:
-            logger.info("B站凭证需要刷新，正在刷新...")
-            await bili_credential.refresh()
-            await save_credential_to_file(bili_credential)
-            logger.info("B站凭证刷新成功")
-        else:
-            logger.debug("B站凭证不需要刷新")
-    except Exception as e:
-        logger.error("检查或刷新凭证时出错", e=e)
-
-
-PLUGIN_CACHE_DIR = DATA_PATH / "cache" / MODULE_NAME
-PLUGIN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-AVATAR_CACHE_DIR = PLUGIN_CACHE_DIR / "avatars"
-AVATAR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-BANGUMI_COVER_CACHE_DIR = PLUGIN_CACHE_DIR / "covers"
-BANGUMI_COVER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-IMAGE_CACHE_DIR = PLUGIN_CACHE_DIR / "image"
-IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-DYNAMIC_PATH = DATA_PATH / MODULE_NAME / "dynamic"
-DYNAMIC_PATH.mkdir(exist_ok=True, parents=True)
+        start, stop = (
+            datetime.strptime(t.strip(), "%H:%M").time()
+            for t in setting("SLEEP_TIME_RANGE").split("-")
+        )
+    except ValueError:
+        return False
+    now = datetime.now().time()
+    return (now >= start or now < stop) if start > stop else start <= now < stop
