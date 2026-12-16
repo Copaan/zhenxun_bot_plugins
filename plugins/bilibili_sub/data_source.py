@@ -11,12 +11,20 @@ from zhenxun.services.log import logger
 from . import client, ledger
 from .auth import accounts, app, web
 from .channels import Page, Unavailable, live_start, number, require
-from .config import limit, setting, sleeping
-from .model import BiliBinding, BiliCursor, BiliHint, BiliSub
-from .subscriptions import UPLOADS, enabled_profile, is_paused, migrate, write_lock
+from .config import limit, setting, sleep_window, sleeping
+from .model import BiliBinding, BiliCursor, BiliDelivery, BiliHint, BiliSub
+from .subscriptions import (
+    UPLOADS,
+    enabled_profile,
+    instance_active,
+    is_paused,
+    migrate,
+    write_lock,
+)
 
 _scan = asyncio.Lock()
 _broadcast = asyncio.Lock()
+_quiet_start: int | None = None
 
 
 def _identity(data):
@@ -328,6 +336,57 @@ async def scan_live() -> int:
             )
             count += _counts(results)
         return count
+
+
+async def ready_to_deliver() -> bool:
+    """休眠后等两路首轮检查结束，再一次性圈定待合并的自动投递。"""
+    global _quiet_start
+    marker = {"source_id": 0, "channel": "sleep"}
+    if window := sleep_window():
+        start, end = window
+        if _quiet_start != start:
+            await BiliCursor.update_or_create(
+                **marker, defaults={"started": start, "due": end, "state": "quiet"}
+            )
+            _quiet_start = start
+        return False
+    if _quiet_start is None:
+        pending = await BiliCursor.get_or_none(**marker)
+        _quiet_start = pending.started if pending else 0
+    if not _quiet_start:
+        return True
+    if _scan.locked() or _broadcast.locked():
+        return False
+    await asyncio.gather(scan(), scan_live())
+    if (
+        _scan.locked()
+        or _broadcast.locked()
+        or sleeping()
+        or not await enabled_profile()
+    ):
+        return False
+    async with write_lock, in_transaction() as db:
+        if not instance_active() or sleeping():
+            return False
+        if (
+            await BiliCursor.filter(**marker, started=_quiet_start)
+            .using_db(db)
+            .delete()
+        ):
+            await (
+                BiliDelivery.filter(
+                    state="queued",
+                    attempts=0,
+                    replay="",
+                    operator="",
+                    updated__gte=_quiet_start,
+                    reason="",
+                )
+                .using_db(db)
+                .update(reason=f"wake:{_quiet_start}:")
+            )
+    _quiet_start = 0
+    return True
 
 
 async def prioritize(rows: list[BiliBinding]):

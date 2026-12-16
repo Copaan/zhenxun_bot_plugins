@@ -248,6 +248,8 @@ def web_item(card: dict, uid: int, now: int) -> Item | None:
 def web_page(data: dict, uids: set[int], *, feed=False) -> Page:
     """关注流只投影已订阅的作者，不把其他关注内容落盘。"""
     cards = data.get("items")
+    if feed and cards == [] and data.get("has_more") is False:
+        return Page([], state="empty")
     if not isinstance(cards, list) or not cards:
         raise Unavailable("empty")
     require(len(cards) <= 100)

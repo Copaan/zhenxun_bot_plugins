@@ -16,7 +16,10 @@ from .utils import clear_cache
 
 __plugin_meta__ = PluginMetadata(
     name="B站订阅",
-    description="按会话订阅哔哩哔哩动态、投稿、直播和番剧，支持独立登录与投递核验。",
+    description=(
+        "按会话订阅哔哩哔哩动态、投稿、直播和番剧，"
+        "支持 Web 和 App 扫码、定时休眠与投递核验。"
+    ),
     usage="""
 ## B站订阅
 
@@ -33,10 +36,10 @@ __plugin_meta__ = PluginMetadata(
 """.strip(),
     extra=PluginExtraData(
         author="HibiKier",
-        version="2.1.1",
+        version="2.2.0",
         superuser_help=(
             "WebUI → 插件 → 外置插件 → B站订阅："
-            "登录、批量管理、过滤、采集和投递核验。"
+            "登录、批量管理、过滤、采集、定时休眠和投递核验。"
         ),
         configs=CONFIGS,
     ).to_dict(),

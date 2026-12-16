@@ -99,7 +99,10 @@ async def _record(db, sub: BiliSub, items: list[Item], started: int, now: int) -
         if started:
             for row in targets:
                 count += await _queue(db, event, row)
-    await BiliHint.filter(source_id=sub.id, key__in=list(keys)).using_db(db).delete()
+    # 其他入口的基线不能取消仍需核实的 App 新增线索。
+    confirmed = [key for key, event in existing.items() if not event.baseline]
+    if confirmed:
+        await BiliHint.filter(source_id=sub.id, key__in=confirmed).using_db(db).delete()
     return count
 
 
@@ -183,7 +186,26 @@ async def accept(cursor: BiliCursor, sub: BiliSub, page: Page, interval: int) ->
         baseline = not cursor.verified
         channel = cursor.channel
         if channel in ("web", "video", "app"):
-            joined = _join(cursor, page)
+            try:
+                joined = _join(cursor, page)
+            except Unavailable as exc:
+                # 空间旧动态可能已全部删除。完整单页能证明新动态存在，
+                # 不能证明中间没有缺失；只记录上次核实后发布的内容，保留旧边界。
+                if (
+                    exc.reason != "gap"
+                    or channel != "web"
+                    or baseline
+                    or not cursor.started
+                    or page.cursor
+                    or cursor.draft
+                ):
+                    raise
+                fresh = [it for it in page.items if it.published > cursor.verified]
+                if not fresh:
+                    raise
+                count = await _record(db, sub, fresh, cursor.started, now)
+                await _advance(db, cursor, now, interval, state="gap", failures=0)
+                return count
             if joined is None:
                 await _advance(
                     db, cursor, now, 15, draft=cursor.draft, state="paging", failures=0
@@ -271,6 +293,10 @@ async def accept_feed(
     for item in page.items:
         grouped.setdefault(item.uid, []).append(item)
     async with write_lock, in_transaction() as db:
+        if page.state == "empty":
+            # 空关注流不证明没有更新，保持上次核实时间，按配置间隔再查。
+            await _advance(db, cursor, now, interval, state="empty", failures=0)
+            return 0
         for uid, items in grouped.items():
             sub = sources[uid]
             started = cursor.started
@@ -281,9 +307,7 @@ async def accept_feed(
                     identity=cursor.identity,
                     using_db=db,
                 )
-                if not space or not space.started:
-                    continue
-                started = space.started
+                started = space.started if space else 0
             count += await _record(db, sub, items, started, now)
         await _advance(db, cursor, now, interval, state="ok", verified=now, failures=0)
     return count

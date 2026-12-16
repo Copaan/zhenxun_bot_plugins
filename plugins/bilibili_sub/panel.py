@@ -13,7 +13,7 @@ from zhenxun.models.group_console import GroupConsole
 from . import editor
 from .auth import accounts
 from .channels import CHANNEL_STATUS, InvalidAction, Unavailable
-from .config import setting, sleeping
+from .config import save_sleep, setting, sleep_revision, sleep_times, sleeping
 from .data_source import prioritize
 from .editor import choice, op
 from .filter import FLAGS, RULES
@@ -37,6 +37,7 @@ TABS = {
     "accounts": ("登录", ""),
     "sources": ("采集", "搜索名称或 UID"),
     "deliveries": ("投递", "名称、UID、群号或 Bot"),
+    "sleep": ("休眠", ""),
 }
 CHANNEL = {
     "web": "Web 空间",
@@ -96,11 +97,12 @@ def _credentials():
             "valid": ("已授权", "good"),
             "expired": ("已失效", "alert"),
             "storage": ("读取失败", "alert"),
+            "changed": ("需重新扫码", "warn"),
         }[state]
         hint = (
-            "空间逐个核对，关注流只加速已关注的来源。不会自动关注。"
+            "空间逐个核对，关注流仅用于加速，不会自动关注。关闭页面后仍会定期核验。"
             if kind == "web"
-            else "通过电视端扫码授权，不借用 Web 登录。仅核对公开内容。"
+            else "用哔哩哔哩 App 扫码，手机上会显示电视端登录。与 Web 分开保存。"
         )
         actions = []
         if meta["available"]:
@@ -118,11 +120,13 @@ def _credentials():
                 )
             )
         else:
-            label, tone = "未配置", "warn"
-            hint = (
-                "需在服务端配置获准使用的 ZX_BILI_APP_KEY 和 ZX_BILI_APP_SECRET。"
-                "不影响 Web 登录或其他独立采集。"
-            )
+            label, tone = "暂不可用", "warn"
+            hint = "请检查电视端登录组件和客户端配置。Web 登录不受影响。"
+        if state == "changed" and meta["available"]:
+            hint = "App 客户端已变化，请恢复原配置或重新扫码。"
+        if meta["last_issue"] and state == "valid":
+            hint += f" 最近核验：{meta['last_issue']}，已保留本机登录。"
+            tone = "warn"
         if state != "missing":
             actions.append(
                 op(
@@ -137,11 +141,16 @@ def _credentials():
                     ),
                 )
             )
-        facts = [
-            ["账号", meta["account"] or "—"],
-            ["续期", "可自动续期" if meta["refreshable"] else "—"],
-        ]
-        if kind == "app":
+        facts = [["账号", meta["account"] or "—"]]
+        if state == "valid":
+            facts.append(["登录时间", _date(meta["authorized_at"])])
+            if kind == "web":
+                facts.append(["最近核验", _date(meta["verified_at"])])
+                actions.append(op("verify", "核验登录", kind, account.revision))
+            facts.append(["续期", "自动续期" if meta["refreshable"] else "需扫码"])
+            if meta["renewed_at"]:
+                facts.append(["最近续期", _date(meta["renewed_at"])])
+        if kind == "app" and meta["expires"]:
             facts.append(["到期时间", _date(meta["expires"])])
         rows.append(
             {
@@ -162,6 +171,60 @@ def _credentials():
     return rows
 
 
+def _sleep_settings():
+    """管理此插件下所有 Bot 和会话共用的休眠时间。"""
+    enabled = setting("ENABLE_SLEEP_MODE")
+    start, end = sleep_times()
+    local = datetime.now().astimezone()
+    offset = local.strftime("%z")
+    invalid = not start or start == end
+    active = sleeping()
+    state = "休眠中" if active else "已启用" if enabled else "已关闭"
+    return {
+        "id": "sleep",
+        "title": "定时休眠",
+        "subtitle": "全部 Bot 和会话",
+        "tags": [],
+        "caption": "" if invalid else f"{start} - {end}",
+        "state": "时间无效" if invalid else state,
+        "tone": "warn" if active or invalid else "good" if enabled else "muted",
+        "icon": "clock",
+        "shade": "lilac",
+        "hint": "按真寻所在设备的本地时间执行，支持跨午夜。休眠期间不发消息。",
+        "facts": [["本机时间", f"{local:%H:%M} (UTC{offset[:3]}:{offset[3:]})"]],
+        "form": op(
+            "save_sleep",
+            "保存休眠设置",
+            "sleep",
+            sleep_revision(),
+            fields=[
+                editor.field(
+                    "start",
+                    "开始时间",
+                    start,
+                    placeholder="23:00",
+                    limit=5,
+                    required=True,
+                ),
+                editor.field(
+                    "end", "结束时间", end, placeholder="07:30", limit=5, required=True
+                ),
+                editor.field("enabled", "启用定时休眠", enabled, "switch"),
+                editor.field(
+                    "collect",
+                    "休眠期间继续采集",
+                    setting("COLLECT_DURING_SLEEP"),
+                    "switch",
+                    requires="enabled",
+                ),
+            ],
+            note="格式 HH:MM。休眠结束后，同一 Bot 在同一会话首轮超过 3 条时"
+            "合并转发，不另发 @全体。",
+        ),
+        "actions": [],
+    }
+
+
 def _source(cur, sub, waiting):
     kind = CHANNEL[cur.channel]
     state = CHANNEL_STATUS.get(cur.state, "暂不可用")
@@ -178,8 +241,14 @@ def _source(cur, sub, waiting):
         and not accounts["app" if cur.channel == "app" else "web"].current
     ):
         state, tone = "需登录", "warn"
+    elif cur.channel == "feed" and cur.state == "empty" and not cur.failures:
+        tone = "info"
+        hint = "本次关注流为空，保留上次核实时间，按正常间隔再查。"
     elif sub and cur.state == "gap":
-        hint = "翻页未接上旧进度，会保留原边界继续尝试。仅在接受可能漏推时重建基线。"
+        tone = "warn"
+        hint = "未接上旧进度，保留原边界重试。仅在接受可能漏推时重建基线。"
+        if cur.channel == "web":
+            hint += "完整单页中晚于上次核实的新动态仍会按订阅设置处理。"
         actions.append(
             op(
                 "rebase",
@@ -234,7 +303,7 @@ def _delivery(job, event):
         or event.payload.get("author")
         or event.key
     )[:70]
-    hint = REASONS.get(job.reason, "")
+    hint = REASONS.get(job.reason.rsplit(":", 1)[-1], "")
     if job.state == "unknown":
         hint = "已提交但回执不明，系统不会自动重发。请先在接收会话中核对。"
         actions = [
@@ -387,6 +456,8 @@ async def _bindings(query, params, page):
 async def _rows(tab, page, q, flag, bots, params, *, enabled):
     if tab == "accounts":
         return _credentials(), 1, 2
+    if tab == "sleep":
+        return [_sleep_settings()], 1, 1
     match = BiliSub.filter(uname__icontains=q)
     if ident := re.fullmatch(r"(?i)(?:ss|uid)?\s*([0-9]{1,18})", q):
         n = int(ident[1])
@@ -575,11 +646,14 @@ async def _execute(params, session):
     ref = params.get("ref", "")
     revision = params.get("revision", "")
     fields = params.get("fields", {})
+    if op == "save_sleep" and ref == "sleep":
+        save_sleep(fields, revision)
+        return {"message": "已保存休眠设置。"}
     if op in ("identify", "pick", "targets", "add"):
         return await editor.edit(op, ref, fields, session)
     if op in ("pause", "resume", "remove") and not ref and set(fields) == {"selection"}:
         return await _bulk(op, fields["selection"])
-    if op in ("login", "poll", "cancel", "logout") and ref in accounts:
+    if op in ("login", "poll", "cancel", "logout", "verify") and ref in accounts:
         account = accounts[ref]
         nonce = params.get("nonce", "")
         if op == "cancel":
@@ -589,6 +663,9 @@ async def _execute(params, session):
             return {"state": await account.poll(session, nonce)}
         if account.revision != revision:
             raise InvalidAction("登录信息已变化，请刷新后再操作。")
+        if op == "verify":
+            await account.verify()
+            return {"message": "已核验，Web 登录有效。"}
         if op == "logout":
             account.clear()
             return {"message": "已清除本机登录。"}
@@ -601,7 +678,9 @@ async def _execute(params, session):
                 "poll": "poll",
                 "cancel": "cancel",
                 "title": "Web 登录" if ref == "web" else "App 登录",
-                "note": "用哔哩哔哩扫码，核对设备后确认。请勿分享二维码。",
+                "note": "用哔哩哔哩扫码，核对账号和设备后确认。登录仅在本机加密保存。"
+                if ref == "web"
+                else "用哔哩哔哩 App 扫码，核对电视端登录提示后确认。请勿分享二维码。",
             }
         }
     if op in ("retry", "received", "not_received") and re.fullmatch(
