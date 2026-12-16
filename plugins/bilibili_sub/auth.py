@@ -11,7 +11,7 @@ import re
 import secrets
 import tempfile
 import time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes, serialization
@@ -27,6 +27,10 @@ from .subscriptions import enabled_profile, instance_active
 
 WEB = PASSPORT + "/x/passport-login/web/"
 TV = PASSPORT + "/x/passport-tv-login/qrcode/"
+WEB_SCAN = {
+    ("account.bilibili.com", "/h5/account-h5/auth/scan-web"),
+    ("passport.bilibili.com", "/h5-app/passport/login/scan"),
+}
 RSA_KEY = b"""-----BEGIN PUBLIC KEY-----
 MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDLgd2OAkcGVtoE3ThUREbio0Eg
 Uc/prcajMKXvkCKFCWhJYJcLkcM2DKKcSeFpD/j6Boy538YXnR6VhcuUJOhH2x71
@@ -66,6 +70,27 @@ def _secret(value) -> str:
         "credential",
     )
     return value
+
+
+def _qr_link(data: object, *, web: bool) -> tuple[str, str]:
+    """校验扫码入口，确保 Web 二维码与本次轮询使用同一登录码。"""
+    if not isinstance(data, dict):
+        raise Unavailable("qr")
+    link = _secret(data.get("url"))
+    code = _secret(data.get("qrcode_key" if web else "auth_code"))
+    require(len(link) <= 2048 and not any(c in link for c in "\\ #"), "qr")
+    try:
+        parsed = urlsplit(link)
+        query = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=32)
+    except ValueError:
+        raise Unavailable("qr") from None
+    require(parsed.scheme == "https" and parsed.path and query, "qr")
+    if web:
+        require((parsed.netloc, parsed.path) in WEB_SCAN, "qr")
+        require(query.get("qrcode_key") == [code], "qr")
+    else:
+        require(parsed.netloc == "passport.bilibili.com", "qr")
+    return link, code
 
 
 def _vault() -> Fernet:
@@ -271,29 +296,18 @@ class Account:
     async def _generate(self, owner: str, version: int):
         if self.kind == "web":
             doc, _ = await request(WEB + "qrcode/generate")
-            key, ttl = "qrcode_key", 150
+            ttl = 150
         else:
             doc, _ = await request(
                 TV + "auth_code", post=True, params=_tv_params(local_id="0")
             )
-            key, ttl = "auth_code", 60
-        data = doc["data"]
-        link = _secret(data["url"])
-        parsed = urlsplit(link)
-        require(
-            parsed.scheme == "https"
-            and parsed.netloc == "passport.bilibili.com"
-            and parsed.path
-            and parsed.query
-            and "\\" not in link
-            and len(link) <= 2048,
-            "qr",
-        )
+            ttl = 60
+        link, code = _qr_link(doc.get("data"), web=self.kind == "web")
         if not instance_active() or version != self._version:
             raise InvalidAction("本次登录已取消，请重新申请。")
         image = BytesIO()
         qrcode.make(link, box_size=6, border=4).save(image)
-        self._login = Challenge(owner, _secret(data[key]), time.monotonic() + ttl)
+        self._login = Challenge(owner, code, time.monotonic() + ttl)
         return self._login.nonce, image.getvalue(), ttl
 
     def cancel(self, owner: str, nonce: str):

@@ -317,6 +317,9 @@ def video_page(data: dict, uid: int, page: int) -> Page:
             "title": text(row.get("title")),
             "body": text(row.get("desc", row.get("description")), 1200),
             "author": text(row.get("upName", row.get("author")), 80),
+            "avatar": picture(
+                row.get("upFace") or (row.get("owner") or {}).get("face")
+            ),
             "url": f"https://www.bilibili.com/video/av{aid}",
             "images": [picture(row.get("pic") or row.get("cover"))],
         }
@@ -366,6 +369,7 @@ def live_page(room: dict, uid: int, room_id: int) -> Page:
             "label": "开播",
             "title": text(room.get("title")),
             "author": text(room.get("uname"), 80),
+            "avatar": picture(room.get("face")),
             "room": str(rid),
             "images": [picture(room.get("user_cover") or room.get("keyframe"))],
             "url": f"https://live.bilibili.com/{rid}",
@@ -417,6 +421,7 @@ def season_page(data: dict, sid: int) -> Page:
                         )
                     ),
                     "images": [picture(row.get("cover") or data.get("cover"))],
+                    "cover": picture(data.get("cover")),
                     "url": f"https://www.bilibili.com/bangumi/play/ep{eid}",
                 },
             )

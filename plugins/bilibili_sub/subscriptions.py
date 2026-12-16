@@ -8,6 +8,7 @@ import time
 
 import nonebot
 from tortoise.exceptions import IntegrityError
+from tortoise.functions import Max
 from tortoise.transactions import in_transaction
 
 from zhenxun.models.bot_console import BotConsole
@@ -18,13 +19,14 @@ from zhenxun.services.plugin_host import plugin_host
 from zhenxun.services.plugin_policy import plugin_policy_service
 from zhenxun.utils.platform import PlatformUtils
 
-from .channels import InvalidAction, text
+from .channels import InvalidAction, picture, text
 from .config import MODULE, setting
 from .filter import FLAGS, RULES, options
 from .model import (
     BiliBinding,
     BiliCursor,
     BiliDelivery,
+    BiliEvent,
     BiliHint,
     BiliSub,
     BiliSubTarget,
@@ -68,6 +70,34 @@ def target_label(target: str) -> str:
 
 def source_label(sub: BiliSub) -> str:
     return sub.uname or (f"UID {sub.uid}" if sub.uid > 0 else f"ss{-sub.uid}")
+
+
+async def source_previews(ids: list[int]) -> dict[int, tuple[str, str]]:
+    """从各来源最近的已核实事件中批量提取头像或番剧封面、最新集标题。"""
+    if not ids:
+        return {}
+    latest = (
+        await BiliEvent.filter(source_id__in=ids)
+        .annotate(last=Max("published"))
+        .group_by("source_id", "kind")
+        .values_list("last", flat=True)
+    )
+    if not latest:
+        return {}
+    events = (
+        await BiliEvent.filter(source_id__in=ids, published__in=list(latest))
+        .order_by("published", "id")
+        .only("source_id", "kind", "payload")
+    )
+    previews = {}
+    for event in events:
+        payload = event.payload
+        if event.kind == "season":
+            cover = payload.get("cover") or (payload.get("images") or [""])[0]
+            previews[event.source_id] = (picture(cover), payload.get("title", ""))
+        elif avatar := picture(payload.get("avatar")):
+            previews[event.source_id] = (avatar, "")
+    return previews
 
 
 def push_tags(sub: BiliSub, row: BiliBinding) -> list[str]:

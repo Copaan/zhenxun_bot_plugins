@@ -14,7 +14,6 @@ from nonebot_plugin_alconna import (
 )
 from nonebot_plugin_session import EventSession
 from nonebot_plugin_waiter import prompt
-from tortoise.functions import Max
 
 from zhenxun.services.log import logger
 from zhenxun.utils.platform import PlatformUtils
@@ -24,7 +23,7 @@ from .channels import InvalidAction, Unavailable
 from .client import ID, SERIES, SHARE, identifier, resolve
 from .config import MODULE, setting
 from .delivery import can_mention
-from .model import BiliBinding, BiliEvent, BiliSub
+from .model import BiliBinding, BiliSub
 from .subscriptions import (
     Source,
     defaults,
@@ -33,6 +32,7 @@ from .subscriptions import (
     migrate,
     push_tags,
     source_label,
+    source_previews,
     subscribe,
     unsubscribe,
 )
@@ -161,37 +161,17 @@ async def _entries(rows: list[BiliBinding]) -> list[dict]:
     """从本地已核实事件中读取头像、封面和最近一集，不逐个查询 B 站。"""
     ids = [r.source_id for r in rows]
     sources = {s.id: s for s in await BiliSub.filter(id__in=ids)}
-    latest = (
-        await BiliEvent.filter(
-            source_id__in=ids, kind__in=["season", "dynamic", "video"]
-        )
-        .annotate(last=Max("published"))
-        .group_by("source_id", "kind")
-        .values_list("last", flat=True)
-    )
-    metadata = {}
-    if latest:
-        events = (
-            await BiliEvent.filter(source_id__in=ids, published__in=list(latest))
-            .order_by("published", "id")
-            .only("source_id", "kind", "payload")
-        )
-        for event in events:
-            if event.kind == "season" or event.payload.get("avatar"):
-                metadata[event.source_id] = event.payload
+    previews = await source_previews(ids)
     entries = []
     for row in rows:
         sub = sources[row.source_id]
-        payload = metadata.get(sub.id, {})
+        image, title = previews.get(sub.id, ("", ""))
         if sub.uid < 0:
-            title = payload.get("title", "")
             if title.isdigit():
                 title = f"第 {title} 话"
             note = f"ss{-sub.uid}" + (f" · 更新至 {title}" if title else "")
-            image = (payload.get("images") or [""])[0]
         else:
             note = f"UID {sub.uid}" + (f" · 房间 {sub.room_id}" if sub.room_id else "")
-            image = payload.get("avatar", "")
         tags = ["已暂停"] if is_paused(row.options) else push_tags(sub, row)
         entries.append(
             {

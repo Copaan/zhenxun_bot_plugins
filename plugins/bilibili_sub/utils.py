@@ -41,15 +41,21 @@ async def _cached(session, url: str, uid: int = 0) -> str:
     else:
         return ""
     try:
+        if path.is_symlink():
+            return ""
+        data = b""
         if (
             path.is_file()
-            and not path.is_symlink()
             and (not uid or path.stat().st_size < 24000)
             and time.time() - path.stat().st_mtime
             < limit("CACHE_TTL_DAYS", 1, 365) * 86400
         ):
             data = await asyncio.to_thread(path.read_bytes)
-        elif safe:
+            if uid and not (
+                data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9")
+            ):
+                data = b""
+        if not data and safe:
             async with session.get(safe, allow_redirects=False) as response:
                 if response.status != 200 or not response.content_type.startswith(
                     "image/"
@@ -63,7 +69,7 @@ async def _cached(session, url: str, uid: int = 0) -> str:
                 data = await asyncio.to_thread(
                     _compact, bytes(body), path, 112 if uid else 960
                 )
-        else:
+        if uid and len(data) >= 24000:
             return ""
         return (
             "data:image/jpeg;base64," + base64.b64encode(data).decode() if data else ""
@@ -72,24 +78,30 @@ async def _cached(session, url: str, uid: int = 0) -> str:
         return ""
 
 
-async def portraits(sources: dict[int, str]) -> dict[int, str]:
+async def portraits(sources: dict[int, str], *, timeout: float = 4) -> dict[int, str]:
     """为来源预览和订阅列表提供小尺寸本机缩略图，缺图时使用文字占位。"""
     if not sources:
         return {}
+
+    async def load(session):
+        images = await asyncio.gather(
+            *(_cached(session, url, uid) for uid, url in sources.items())
+        )
+        return dict(zip(sources, images))
+
+    if not any(sources.values()):
+        return await load(None)
     try:
         async with (
             proxy_runtime.request_scope(owner=MODULE),
             aiohttp.ClientSession(
                 cookie_jar=aiohttp.DummyCookieJar(),
-                timeout=aiohttp.ClientTimeout(total=4),
+                timeout=aiohttp.ClientTimeout(total=timeout),
                 headers={"Referer": "https://www.bilibili.com/"},
                 connector=aiohttp.TCPConnector(limit=4),
             ) as session,
         ):
-            images = await asyncio.gather(
-                *(_cached(session, url, uid) for uid, url in sources.items())
-            )
-        return dict(zip(sources, images))
+            return await load(session)
     except Exception:
         return {}
 

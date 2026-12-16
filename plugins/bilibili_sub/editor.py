@@ -1,5 +1,6 @@
 """管理页的来源识别、目标选择和订阅编辑。确认前只保留短时会话草稿。"""
 
+import asyncio
 from dataclasses import dataclass
 import re
 import secrets
@@ -11,8 +12,8 @@ from tortoise.expressions import Subquery
 from zhenxun.models.bot_group_policy import BotGroupMembership
 from zhenxun.utils.platform import PlatformUtils
 
-from .channels import InvalidAction
-from .client import resolve
+from .channels import InvalidAction, Unavailable, picture
+from .client import resolve, rooms
 from .config import setting
 from .filter import FLAGS, RULES
 from .model import BiliBinding, BiliSub
@@ -23,12 +24,14 @@ from .subscriptions import (
     peers,
     push_tags,
     source_label,
+    source_previews,
     subscribe,
     target_label,
 )
 from .utils import portraits
 
 PAUSE_NOTE = "将撤销尚未提交的消息，恢复后只自动推送新内容。"
+_image_retry: dict[tuple[int, str], float] = {}
 
 
 def op(action, label, ref: str | int = "", revision: str | int = "", **extra):
@@ -134,7 +137,43 @@ def content_fields(values, season: bool, *, private=False, creating=False):
     return fields
 
 
-def binding(row: BiliBinding, sub: BiliSub, choices: list):
+async def binding_images(subs: dict[int, BiliSub], active: set[int]) -> dict[int, str]:
+    """优先读取本页缩略图。缺图时复用已核实的事件，仅批查一次缺资料的 UP。"""
+    images = await portraits({sub.uid: "" for sub in subs.values()})
+    missing = [
+        sid for sid, sub in subs.items() if sid in active and not images.get(sub.uid)
+    ]
+    if not missing:
+        return images
+    previews = await source_previews(missing)
+    now = time.monotonic()
+    for key, deadline in list(_image_retry.items()):
+        if deadline <= now:
+            del _image_retry[key]
+    # 同一张图短时内不重复请求，新采集到的头像可立即使用。
+    urls = {}
+    for sid in missing:
+        uid, url = subs[sid].uid, previews.get(sid, ("", ""))[0]
+        if (url or uid > 0) and (uid, url) not in _image_retry:
+            _image_retry[uid, url] = now + 300
+            urls[uid] = url
+    uids = [uid for uid, url in urls.items() if uid > 0 and not url]
+    if uids:
+        try:
+            rows = await asyncio.wait_for(rooms(uids), timeout=1.5)
+        except (Unavailable, asyncio.TimeoutError):
+            rows = {}
+        for uid in uids:
+            row = rows.get(str(uid))
+            if isinstance(row, dict) and str(row.get("uid")) == str(uid):
+                urls[uid] = picture(row.get("face"))
+    available = {uid: url for uid, url in urls.items() if url}
+    if available:
+        images.update(await portraits(available, timeout=2))
+    return images
+
+
+def binding(row: BiliBinding, sub: BiliSub, choices: list, image: str = ""):
     """生成订阅详情、可用操作和对应的设置表单。"""
     target = target_label(row.target)
     season = sub.uid < 0
@@ -220,6 +259,8 @@ def binding(row: BiliBinding, sub: BiliSub, choices: list):
         "state": state,
         "tone": tone,
         "icon": "book" if season else "tv",
+        "image": image,
+        "imageShape": "cover" if season else "avatar",
         "shade": "gold" if season else "sky",
         "facts": facts,
         "form": form,

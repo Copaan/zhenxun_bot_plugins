@@ -391,7 +391,7 @@
         "description": "分目标管理 B 站动态、投稿、直播和番剧订阅，支持扫码授权与投递核验",
         "usage": "添加订阅[UP/直播/番剧] 来源 [-a]、查看订阅、删除订阅 编号；登录和高级设置在 WebUI 管理",
         "author": "HibiKier",
-        "version": "2.1.0",
+        "version": "2.1.1",
         "plugin_type": "NORMAL",
         "is_dir": true
     },

@@ -384,7 +384,7 @@ async def _bindings(query, params, page):
     return entries, page, count
 
 
-async def _rows(tab, page, q, flag, bots, params):
+async def _rows(tab, page, q, flag, bots, params, *, enabled):
     if tab == "accounts":
         return _credentials(), 1, 2
     match = BiliSub.filter(uname__icontains=q)
@@ -434,8 +434,18 @@ async def _rows(tab, page, q, flag, bots, params):
         s.id: s for s in await BiliSub.filter(id__in=[row.source_id for row in entries])
     }
     if tab == "bindings":
+        active = {
+            r.source_id
+            for r in entries
+            if enabled and not r.pending and not is_paused(r.options)
+        }
+        images = await editor.binding_images(subs, active)
         return (
-            [editor.binding(r, subs[r.source_id], bots) for r in entries],
+            [
+                editor.binding(r, sub, bots, images.get(sub.uid, ""))
+                for r in entries
+                if (sub := subs.get(r.source_id))
+            ],
             page,
             count,
         )
@@ -479,6 +489,7 @@ async def panel(params: dict, session: str):
         params.get("filter", ""),
         bots,
         params,
+        enabled=bool(enabled),
     )
     pending = await BiliBinding.filter(pending=True).count()
     queued = await BiliDelivery.filter(state__in=IN_QUEUE).count()
