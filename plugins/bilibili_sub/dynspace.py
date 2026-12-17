@@ -9,6 +9,7 @@ import ssl
 import struct
 import time
 from typing import Any
+from urllib.parse import unquote, urlsplit
 import zlib
 
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
@@ -45,12 +46,17 @@ from .channels import (
     timestamp,
 )
 from .config import MODULE
-from .network import MAX_BYTES, check_code, guarded, retry_after
+from .network import MAX_BYTES, buvid_cookies, check_code, guarded, retry_after
 
 HOST = "app.bilibili.com"
 METHOD = "/bilibili.app.dynamic.v2.Dynamic/DynSpace"
 DETAIL = "/bilibili.app.dynamic.v2.Dynamic/DynDetail"
 OPUS = "/bilibili.app.dynamic.v2.Opus/OpusDetail"
+APP_UA = (
+    "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230901.001) "
+    "os/android model/Pixel 7 mobi_app/android_hd build/1450000 "
+    "channel/bili innerVer/1450000 osVer/13 network/2"
+)
 KINDS = {
     1: "FORWARD",
     2: "AV",
@@ -468,7 +474,7 @@ def decode(headers, trailers, body: bytes) -> bytes:
             else:
                 statuses.append(code)
     if 7 in statuses or 8 in statuses:
-        raise Unavailable("denied", max(1800, wait), status=200)
+        raise Unavailable("denied", wait, status=200)
     for code in codes:
         check_code(code, wait)
     if 16 in statuses:
@@ -495,7 +501,9 @@ def decode(headers, trailers, body: bytes) -> bytes:
     return data
 
 
-async def _read(reader, writer, method: str, query: bytes, credential: dict) -> bytes:
+async def _read(
+    reader, writer, method: str, query: bytes, credential: dict, buvid: str = ""
+) -> bytes:
     conn = H2Connection()
     conn.initiate_connection()
     conn.update_settings({SettingCodes.ENABLE_PUSH: 0})
@@ -514,12 +522,14 @@ async def _read(reader, writer, method: str, query: bytes, credential: dict) -> 
         ("accept", "application/grpc"),
         ("app-key", meta.mobi_app),
         NeverIndexedHeaderTuple("x-bili-metadata-bin", metadata),
-        ("user-agent", "ZhenxunSubscription/2.0"),
+        ("user-agent", APP_UA),
         ("te", "trailers"),
         ("grpc-accept-encoding", "identity,gzip"),
         ("content-length", str(len(frame))),
         ("grpc-timeout", "12S"),
     ]
+    if buvid:
+        headers.append(("buvid", buvid))
     if credential:
         headers.extend(
             [
@@ -558,6 +568,53 @@ async def _read(reader, writer, method: str, query: bytes, credential: dict) -> 
                 return decode(headers, trailers, bytes(body))
 
 
+async def _open_h2(proxy_url: str, context: ssl.SSLContext):
+    """直连或通过 HTTP CONNECT 代理建立支持 ALPN h2 的 TLS 连接。"""
+    if not proxy_url:
+        return await asyncio.open_connection(
+            HOST, 443, ssl=context, server_hostname=HOST
+        )
+    parsed = urlsplit(proxy_url)
+    if parsed.scheme != "http" or not parsed.hostname:
+        raise Unavailable("proxy")
+    reader, writer = await asyncio.open_connection(parsed.hostname, parsed.port or 80)
+    try:
+        lines = [f"CONNECT {HOST}:443 HTTP/1.1", f"Host: {HOST}:443"]
+        if parsed.username is not None:
+            cred = (
+                f"{unquote(parsed.username)}:{unquote(parsed.password or '')}"
+            ).encode()
+            token = base64.b64encode(cred).decode("ascii")
+            lines.append(f"Proxy-Authorization: Basic {token}")
+        writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+        await writer.drain()
+        header = await reader.readuntil(b"\r\n\r\n")
+        if len(header) > 8192:
+            raise Unavailable("proxy")
+        status_line = header.split(b"\r\n", 1)[0]
+        if not re.match(rb"^HTTP/1\.[01]\s+200\b", status_line):
+            raise Unavailable("proxy")
+        if hasattr(writer, "start_tls"):
+            await writer.start_tls(context, server_hostname=HOST)
+        else:
+            loop = asyncio.get_running_loop()
+            transport = await loop.start_tls(
+                writer.transport,
+                writer._protocol,
+                context,
+                server_hostname=HOST,
+            )
+            writer._transport = transport
+            reader.set_transport(transport)
+        return reader, writer
+    except Unavailable:
+        writer.close()
+        raise
+    except Exception:
+        writer.close()
+        raise Unavailable("proxy") from None
+
+
 async def rpc(method: str, query, credential: dict) -> bytes:
     """列表使用本插件授权；公开详情不发送身份信息。"""
     if method == METHOD:
@@ -571,21 +628,23 @@ async def rpc(method: str, query, credential: dict) -> bytes:
     async def call():
         valid()
         policy = proxy_runtime.policy_snapshot()
+        proxy_url = ""
         if policy.selected(MODULE) and not policy.bypasses(HOST):
-            raise Unavailable("proxy")
+            if not policy.proxy:
+                raise Unavailable("proxy")
+            proxy_url = policy.proxy
         context = ssl.create_default_context()
         context.set_alpn_protocols(["h2"])
-        reader, writer = await asyncio.open_connection(
-            HOST, 443, ssl=context, server_hostname=HOST
-        )
+        reader, writer = await _open_h2(proxy_url, context)
         try:
             require(
                 writer.get_extra_info("ssl_object").selected_alpn_protocol() == "h2",
                 "rpc",
             )
             valid()
+            buvid = (await buvid_cookies()).get("buvid3", "")
             raw = await _read(
-                reader, writer, method, query.SerializeToString(), credential
+                reader, writer, method, query.SerializeToString(), credential, buvid
             )
         except H2Error:
             raise Unavailable("rpc") from None

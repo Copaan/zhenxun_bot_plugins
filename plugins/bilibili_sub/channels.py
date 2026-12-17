@@ -7,6 +7,7 @@ import time
 from urllib.parse import urlsplit
 
 CST = timezone(timedelta(hours=8))
+CLOCK_SKEW = 120
 CHANNEL_STATUS = {
     "disabled": "插件已停用",
     "too_large": "数据过大",
@@ -101,8 +102,8 @@ def number(value) -> int:
 
 def timestamp(value, now: int) -> int:
     ts = number(value)
-    require(1_200_000_000 <= ts <= now, "timestamp")
-    return ts
+    require(1_200_000_000 <= ts <= now + CLOCK_SKEW, "timestamp")
+    return min(ts, now)
 
 
 def text(value, size=140) -> str:
@@ -154,6 +155,8 @@ def restricted_video(video: dict) -> bool:
     return bool(
         video.get("is_only_fans")
         or video.get("is_upower_exclusive")
+        or video.get("is_charging_arc")
+        or video.get("is_pay")
         or video.get("is_pugv")
         or video.get("is_ugcpay")
         or video.get("ugc_pay")
@@ -207,7 +210,7 @@ def _count(value) -> str:
     return str(n)
 
 
-def _video_info(video: dict) -> dict:
+def video_info(video: dict) -> dict:
     """统一投稿列表的秒数、动态中的时长文本与公开播放数据。"""
     duration = (
         video.get("duration_text") or video.get("duration") or video.get("length")
@@ -295,7 +298,7 @@ def _summary(mods: dict) -> dict:
     if runs := _rich_runs(desc, body):
         result["runs"] = runs
     if major.get("archive"):
-        result["video"] = _video_info(media)
+        result["video"] = video_info(media)
     return result
 
 
@@ -393,9 +396,9 @@ def web_item(card: dict, uid: int, now: int, *, strict=False) -> Item | None:
 
 
 def web_page(data: dict, uids: set[int], *, feed=False) -> Page:
-    """关注流只投影已订阅的作者，不把其他关注内容落盘。"""
+    """关注流只投影已订阅的作者，单条异常卡片不拖死整页。"""
     cards = data.get("items")
-    if feed and cards == [] and data.get("has_more") is False:
+    if cards == [] and data.get("has_more") is False:
         return Page([], state="empty")
     if not isinstance(cards, list) or not cards:
         raise Unavailable("empty")
@@ -403,17 +406,29 @@ def web_page(data: dict, uids: set[int], *, feed=False) -> Page:
     items = []
     now = int(time.time())
     authors = {str(uid) for uid in uids}
+    eligible = 0
+    errors = 0
+    last_reason = "unverified"
     for card in cards:
+        if not isinstance(card, dict):
+            continue
         if card.get("type") in ("DYNAMIC_TYPE_AD", "DYNAMIC_TYPE_BANNER"):
             continue
         author = (card.get("modules") or {}).get("module_author") or {}
         if feed and str(author.get("mid")) not in authors:
             continue
-        uid = number(author.get("mid"))
-        require(uid in uids, "wrong_owner")
-        if item := web_item(card, uid, now):
-            items.append(item)
-    require(items or feed, "unverified")
+        eligible += 1
+        try:
+            uid = number(author.get("mid"))
+            require(uid in uids, "wrong_owner")
+            if item := web_item(card, uid, now):
+                items.append(item)
+        except Unavailable as exc:
+            errors += 1
+            if exc.reason != "unverified":
+                last_reason = exc.reason
+    if eligible and not items and errors == eligible:
+        raise Unavailable(last_reason)
     more = data.get("has_more")
     require(type(more) is bool, "paging")
     cursor = data.get("offset") if more else ""
@@ -430,17 +445,19 @@ def video_item(row: dict, uid: int, now: int) -> Item | None:
     if "owner" in row:
         owners.append(row["owner"]["mid"])
     require(owners and all(number(n) == uid for n in owners), "wrong_owner")
+    state = row.get("state", 0)
     if (
-        type(row.get("state", 0)) is not int
-        or row.get("state", 0) != 0
+        (type(state) is int and state != 0)
+        or (type(state) is bool and state)
+        or type(state) not in (int, bool)
         or restricted_video(row)
         or row.get("in_audit")
         or row.get("visible") is False
     ):
         return None
     aid = number(row["aid"])
-    require(row.get("is_top", False) in (0, 1), "schema")
     published = timestamp(row.get("pubdate", row.get("created")), now)
+    cover = picture(row.get("pic") or row.get("cover"))
     payload = {
         "label": "投稿",
         "title": text(row.get("title")),
@@ -455,8 +472,8 @@ def video_item(row: dict, uid: int, now: int) -> Item | None:
             row.get("upFace") or (row.get("owner") or {}).get("face") or row.get("face")
         ),
         "url": f"https://www.bilibili.com/video/av{aid}",
-        "images": [picture(row.get("pic") or row.get("cover"))],
-        "video": _video_info(row),
+        "images": [cover] if cover else [],
+        "video": video_info(row),
     }
     return Item(
         uid,
@@ -470,26 +487,43 @@ def video_item(row: dict, uid: int, now: int) -> Item | None:
 
 
 def video_page(data: dict, uid: int, page: int) -> Page:
-    """投稿页可能不足一页，是否继续以页号和总数为准。"""
-    meta = data["page"]
-    size, total = meta["size"], meta["total"]
+    """兼容 WBI 空间投稿与旧结构，单条异常不阻断整页。"""
+    meta = data.get("page")
+    if not isinstance(meta, dict):
+        raise Unavailable("paging")
+    if "list" in data and isinstance(data["list"], dict):
+        size, total, num = meta.get("ps"), meta.get("count"), meta.get("pn")
+        rows = data["list"].get("vlist")
+    else:
+        size, total, num = meta.get("size"), meta.get("total"), meta.get("num")
+        rows = data.get("archives")
     require(
         type(size) is int
         and type(total) is int
         and 0 < size <= 100
         and total >= 0
-        and type(meta.get("num")) is int
-        and meta["num"] == page,
+        and type(num) is int
+        and num == page,
         "paging",
     )
-    rows = data["archives"]
     if total == 0 and page == 1 and rows in ([], None):
         return Page([])
     require(isinstance(rows, list) and 0 < len(rows) <= size, "empty")
     require((page - 1) * size + len(rows) <= total, "paging")
     now = int(time.time())
-    items = [item for row in rows if (item := video_item(row, uid, now))]
-    require(items, "unverified")
+    items = []
+    errors = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            errors += 1
+            continue
+        try:
+            if item := video_item(row, uid, now):
+                items.append(item)
+        except Unavailable:
+            errors += 1
+    if not items and errors == len(rows):
+        raise Unavailable("unverified")
     return Page(items, str(page + 1) if page * size < total else "")
 
 
@@ -548,49 +582,56 @@ def live_page(room: dict, uid: int, room_id: int) -> Page:
 
 
 def season_page(data: dict, sid: int) -> Page:
-    """只收录当前季正片列表里已经发布的剧集，不拼接预告或附加分组。"""
+    """只收录当前季正片列表里已经发布的剧集，单集异常不阻断整季更新。"""
     require(number(data["season_id"]) == sid, "wrong_season")
     now = int(time.time())
     items = []
     for row in data["episodes"]:
-        if "season_id" in row:
-            require(number(row["season_id"]) == sid, "wrong_season")
-        if (
-            row.get("is_preview")
-            or row.get("pv")
-            or row.get("section_type")
-            or row.get("is_view_hide")
-            or row.get("badge") in ("预告", "花絮", "PV")
-        ):
+        if not isinstance(row, dict):
             continue
-        eid = number(row.get("id", row.get("ep_id")))
-        require(number(row.get("ep_id", eid)) == eid, "wrong_season")
-        pub = number(row.get("pub_time"))
-        if pub > now:
-            continue
-        require(row.get("status") in (2, 13), "episode_state")
-        key = f"ep:{sid}:{eid}"
-        index = row.get("show_title") or row.get("title")
-        episode = text(str(index) if type(index) is int else index)
-        subtitle = text(row.get("long_title"))
-        items.append(
-            Item(
-                -sid,
-                key,
-                key,
-                "season",
-                timestamp(pub, now),
-                {
-                    "label": "番剧更新",
-                    "author": text(data.get("title")),
-                    "title": f"{episode} {subtitle}".strip(),
-                    "episode": episode,
-                    "subtitle": subtitle,
-                    "images": [picture(row.get("cover") or data.get("cover"))],
-                    "cover": picture(data.get("cover")),
-                    "url": f"https://www.bilibili.com/bangumi/play/ep{eid}",
-                },
+        try:
+            if "season_id" in row:
+                require(number(row["season_id"]) == sid, "wrong_season")
+            if (
+                row.get("is_preview")
+                or row.get("pv")
+                or row.get("section_type")
+                or row.get("is_view_hide")
+                or row.get("badge") in ("预告", "花絮", "PV")
+            ):
+                continue
+            eid = number(row.get("id", row.get("ep_id")))
+            require(number(row.get("ep_id", eid)) == eid, "wrong_season")
+            pub = number(row.get("pub_time"))
+            if pub > now + CLOCK_SKEW:
+                continue
+            if row.get("status") not in (2, 13):
+                continue
+            key = f"ep:{sid}:{eid}"
+            index = row.get("show_title") or row.get("title")
+            episode = text(str(index) if type(index) is int else index)
+            subtitle = text(row.get("long_title"))
+            cover = picture(row.get("cover") or data.get("cover"))
+            items.append(
+                Item(
+                    -sid,
+                    key,
+                    key,
+                    "season",
+                    timestamp(pub, now),
+                    {
+                        "label": "番剧更新",
+                        "author": text(data.get("title")),
+                        "title": f"{episode} {subtitle}".strip(),
+                        "episode": episode,
+                        "subtitle": subtitle,
+                        "images": [cover] if cover else [],
+                        "cover": picture(data.get("cover")),
+                        "url": f"https://www.bilibili.com/bangumi/play/ep{eid}",
+                    },
+                )
             )
-        )
+        except Unavailable:
+            continue
     require(items or (data.get("publish") or {}).get("is_started") == 0, "unverified")
     return Page(sorted(items, key=lambda x: -x.published))

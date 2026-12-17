@@ -1,5 +1,6 @@
 import asyncio
 
+import nonebot
 from nonebot.plugin import PluginMetadata
 from nonebot_plugin_apscheduler import scheduler
 
@@ -11,6 +12,7 @@ from . import commands as commands
 from .config import CONFIGS
 from .data_source import maintain, scan, scan_live
 from .delivery import drain, prune
+from .network import close_session
 from .subscriptions import enabled_profile, migrate
 from .utils import clear_cache
 
@@ -36,7 +38,7 @@ __plugin_meta__ = PluginMetadata(
 """.strip(),
     extra=PluginExtraData(
         author="HibiKier",
-        version="2.4.2",
+        version="2.5.0",
         superuser_help=(
             "WebUI → 插件 → 外置插件 → B站订阅："
             "登录、批量管理、过滤、采集、定时休眠和投递核验。"
@@ -108,3 +110,8 @@ async def cleanup_bilibili_sub_cache():
     if startup_coordinator.runtime_ready:
         await _run(prune)
         await asyncio.to_thread(clear_cache)
+
+
+@nonebot.get_driver().on_shutdown
+async def _shutdown_bilibili_sub():
+    await close_session()

@@ -1,6 +1,7 @@
 """在同一事务中确认采集边界、去重事件和各目标的待发送记录。"""
 
 from dataclasses import asdict
+import random
 import secrets
 import time
 
@@ -14,7 +15,7 @@ from .filter import matches
 from .model import BiliBinding, BiliCursor, BiliDelivery, BiliEvent, BiliHint, BiliSub
 from .subscriptions import allowed, instance_active, is_paused, write_lock
 
-MAX_PAGES = 12
+MAX_PAGES = 6
 ANCHORS = 32
 DRAFT_TTL = 3600
 PAGED = ("web", "video", "app", app_api.VIDEO)
@@ -120,16 +121,19 @@ async def _record(db, sub: BiliSub, items: list[Item], started: int, now: int) -
 
 
 def _join(cursor: BiliCursor, page: Page):
-    """扫描整页并跨页寻找多个旧锚点，未接上时仅保存草稿。"""
+    """扫描整页并跨页寻找旧锚点，命中任一非置顶旧锚点即可衔接。"""
     draft = cursor.draft
     if not page.items:
-        require(
-            cursor.channel in ("video", app_api.VIDEO)
-            and not cursor.anchors
-            and not cursor.pins,
-            "empty",
-        )
-        return [], [], []
+        if not page.cursor and not draft:
+            return list(cursor.anchors), list(cursor.pins), []
+        if not draft:
+            require(
+                cursor.channel in ("video", app_api.VIDEO)
+                and not cursor.anchors
+                and not cursor.pins,
+                "empty",
+            )
+            return [], [], []
     previous = set(cursor.anchors)
     items = {obj["marker"]: Item(**obj) for obj in draft.get("items", [])}
     for item in page.items:
@@ -141,7 +145,7 @@ def _join(cursor: BiliCursor, page: Page):
     pins = [it.marker for it in items.values() if it.pinned]
     matches_at = [i for i, key in enumerate(ordinary) if key in previous]
     # 置顶单独记忆，不能用它在首页提前截断翻页。只有到末页才允许旧记录全部转为置顶。
-    need_more = len(matches_at) < min(2, len(previous)) if previous else not ordinary
+    need_more = not matches_at if previous else not ordinary
     if (page.cursor and need_more) or (
         previous and not matches_at and previous.isdisjoint(pins)
     ):
@@ -179,6 +183,9 @@ def _join(cursor: BiliCursor, page: Page):
 
 async def _advance(db, cursor, now, delay, **values):
     require(instance_active(), "conflict")
+    if delay >= 60:
+        span = min(60, delay // 10)
+        delay = max(30, delay + random.randint(-span, span))
     updated = (
         await BiliCursor.filter(id=cursor.id, revision=cursor.revision)
         .using_db(db)
@@ -195,7 +202,7 @@ async def _advance(db, cursor, now, delay, **values):
 
 
 async def accept(cursor: BiliCursor, sub: BiliSub, page: Page, interval: int) -> int:
-    """只在有效结果已落库时更新核实时间。App 新 ID 还需详情验证发布时间。"""
+    """只在有效结果已落库时更新核实时间。App 动态线索还需详情验证发布时间。"""
     now = int(time.time())
     async with write_lock, in_transaction() as db:
         baseline = not cursor.verified
@@ -204,22 +211,41 @@ async def accept(cursor: BiliCursor, sub: BiliSub, page: Page, interval: int) ->
             try:
                 joined = _join(cursor, page)
             except Unavailable as exc:
-                # 空间旧动态可能已全部删除。完整单页能证明新动态存在，
-                # 不能证明中间没有缺失；只记录上次核实后发布的内容，保留旧边界。
+                # 带绝对时间的入口在跨度过大或旧动态被删时，
+                # 按上次核实时间安全收敛并重置锚点，避免永久分页缺口和反复翻页。
                 if (
                     exc.reason != "gap"
-                    or channel != "web"
+                    or channel not in ("web", "video", app_api.VIDEO)
                     or baseline
                     or not cursor.started
-                    or page.cursor
-                    or cursor.draft
+                    or not cursor.verified
                 ):
                     raise
-                fresh = [it for it in page.items if it.published > cursor.verified]
-                if not fresh:
-                    raise
+                merged = {
+                    obj["marker"]: Item(**obj) for obj in cursor.draft.get("items", [])
+                }
+                for it in page.items:
+                    merged[it.marker] = it
+                all_items = list(merged.values())
+                fresh = [it for it in all_items if it.published > cursor.verified]
+                anchors = [it.marker for it in all_items if not it.pinned][:ANCHORS]
+                pins = [it.marker for it in all_items if it.pinned]
                 count = await _record(db, sub, fresh, cursor.started, now)
-                await _advance(db, cursor, now, interval, state="gap", failures=0)
+                await _advance(
+                    db,
+                    cursor,
+                    now,
+                    interval,
+                    verified=now,
+                    anchors=anchors or list(cursor.anchors),
+                    pins=pins,
+                    draft={},
+                    state="ok",
+                    failures=0,
+                )
+                logger.warning(
+                    f"B站订阅 {channel} #{sub.uid} 分页跨度较大，已按核实时间自动衔接"
+                )
                 return count
             if joined is None:
                 await _advance(
@@ -231,7 +257,7 @@ async def accept(cursor: BiliCursor, sub: BiliSub, page: Page, interval: int) ->
             pins = []
             items = page.items
             anchors = [it.marker for it in items][:ANCHORS]
-        if channel in ("app", app_api.VIDEO):
+        if channel == "app":
             if not baseline and items:
                 known = set(
                     await BiliEvent.filter(
@@ -307,19 +333,36 @@ async def confirm_hint(hint: BiliHint, sub: BiliSub, item: Item | None) -> int:
 
 
 async def accept_feed(
-    cursor, sources: dict[int, BiliSub], page: Page, interval: int
+    cursor,
+    sources: dict[int, BiliSub],
+    page: Page,
+    interval: int,
+    *,
+    space_interval: int = 0,
 ) -> int:
-    """聚合流仅作加速，不读写各 UP 主的空间游标。"""
+    """聚合流用于加速并顺延命中 UP 的空间轮询；连续无命中时自动拉长间隔。"""
     now = int(time.time())
     count = 0
     grouped: dict[int, list[Item]] = {}
     for item in page.items:
         grouped.setdefault(item.uid, []).append(item)
+    misses = int(cursor.draft.get("misses", 0))
     async with write_lock, in_transaction() as db:
-        if page.state == "empty":
-            # 空关注流不证明没有更新，保持上次核实时间，按配置间隔再查。
-            await _advance(db, cursor, now, interval, state="empty", failures=0)
+        if page.state == "empty" or not grouped:
+            misses = min(misses + 1, 10)
+            delay = max(interval, 900) if misses >= 3 else interval
+            await _advance(
+                db,
+                cursor,
+                now,
+                delay,
+                draft={"misses": misses},
+                state="empty" if page.state == "empty" else "ok",
+                verified=cursor.verified if page.state == "empty" else now,
+                failures=0,
+            )
             return 0
+        hit_ids = []
         for uid, items in grouped.items():
             sub = sources[uid]
             started = cursor.started
@@ -332,14 +375,34 @@ async def accept_feed(
                 )
                 started = space.started if space else 0
             count += await _record(db, sub, items, started, now)
-        await _advance(db, cursor, now, interval, state="ok", verified=now, failures=0)
+            hit_ids.append(sub.id)
+        if hit_ids and space_interval >= 120:
+            defer_to = now + space_interval // 2
+            await (
+                BiliCursor.filter(
+                    source_id__in=hit_ids,
+                    channel="web",
+                    identity=cursor.identity,
+                    verified__gt=0,
+                    failures=0,
+                    due__lt=defer_to,
+                )
+                .using_db(db)
+                .update(due=defer_to)
+            )
+        await _advance(
+            db, cursor, now, interval, draft={}, state="ok", verified=now, failures=0
+        )
     return count
 
 
 async def failed(cursor: BiliCursor, exc: Unavailable):
-    """保留最近一次可信时间。分页断点失效时，下次从头对照，绝不跳过缺口。"""
+    """保留最近一次可信时间。分页缺口大幅拉长退避，避免反复翻页冲击上游。"""
     now = int(time.time())
-    delay = max(exc.wait, min(1800, 60 * 2 ** min(cursor.failures, 5)))
+    if exc.reason == "gap":
+        delay = max(exc.wait, 21600)
+    else:
+        delay = max(exc.wait, min(1800, 60 * 2 ** min(cursor.failures, 5)))
     changes = {"draft": {}} if exc.reason in ("gap", "paging") else {}
     await BiliCursor.filter(id=cursor.id, revision=cursor.revision).update(
         checked=now,

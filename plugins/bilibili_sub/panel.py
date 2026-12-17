@@ -14,13 +14,20 @@ from zhenxun.models.group_console import GroupConsole
 from . import app_api, editor
 from .auth import accounts, app_configured
 from .channels import CHANNEL_STATUS, InvalidAction, Unavailable
-from .config import save_sleep, setting, sleep_revision, sleep_times, sleeping
-from .data_source import prioritize
+from .config import (
+    limit,
+    save_sleep,
+    setting,
+    sleep_revision,
+    sleep_times,
+    sleeping,
+)
+from .data_source import _time_factor, prioritize
 from .editor import choice, op
 from .filter import FLAGS, RULES
 from .ledger import replay, resolve_delivery, restart_boundary
 from .model import BiliBinding, BiliCursor, BiliDelivery, BiliEvent, BiliHint, BiliSub
-from .network import cooldowns
+from .network import Cooldown, auth_cooldowns, budget_available, cooldowns, slow_start
 from .subscriptions import (
     CHANGED,
     change,
@@ -43,12 +50,11 @@ TABS = {
 }
 CHANNEL = {
     "web": "Web 空间",
-    "app": "App DynSpace",
-    "video": "Web 投稿",
+    "app": "App DynSpace（备源）",
+    "video": "Web 投稿（备源）",
     app_api.VIDEO: "App 投稿",
     "live": "直播",
-    "season": "Web 番剧",
-    app_api.SEASON: "App 番剧",
+    "season": "番剧",
     "calendar": "番剧日历",
     "feed": "关注流",
 }
@@ -95,12 +101,14 @@ def _resume_time(wait: int) -> str:
     return end.strftime("%m-%d %H:%M:%S UTC%z")
 
 
-def _credentials(waits: dict[str, int]):
+def _credentials(waits: dict[str, Cooldown]):
     rows = []
     for kind, account in accounts.items():
         meta = account.status()
-        verify_wait = waits.get("api", 0) if kind == "web" else 0
-        scan_wait = max(waits.get("login", 0), verify_wait)
+        verify = waits.get("verify") if kind == "web" else None
+        passport = waits.get("login" if kind == "web" else "tv")
+        limits = [item for item in (passport, verify) if item]
+        scan_wait = max(passport.wait if passport else 0, meta["start_wait"])
         name = "Web 登录" if kind == "web" else "App 登录"
         desc = "个人空间与关注流" if kind == "web" else "DynSpace 动态对照"
         state = meta["state"]
@@ -111,17 +119,19 @@ def _credentials(waits: dict[str, int]):
             "storage": ("读取失败", "alert"),
             "changed": ("需重新扫码", "warn"),
         }[state]
-        hint = (
-            "空间逐个核对，关注流仅用于加速，不会自动关注。关闭页面后仍会定期核验。"
-            if kind == "web"
-            else "扫码时请核对电视端登录提示。App 投稿、番剧和用户资料无需登录。"
-        )
+        if kind == "web":
+            hint = "登录后逐个核对空间，关注流仅用于加速，不会自动关注。"
+            if state == "valid":
+                hint += "关闭页面后仍会定期核验。"
+        else:
+            hint = "扫码时请核对电视端登录提示。App 投稿、番剧和用户资料无需登录。"
         actions = []
         if meta["available"]:
+            login_label = "重新扫码" if state == "valid" else "扫码登录"
             actions.append(
                 op(
                     "login",
-                    "重新扫码" if state == "valid" else "扫码登录",
+                    login_label,
                     kind,
                     account.revision,
                     primary=True,
@@ -155,9 +165,16 @@ def _credentials(waits: dict[str, int]):
                 )
             )
         facts = [["账号", meta["account"] or "—"]]
-        if scan_wait and meta["available"]:
-            label_wait = "核验冷却至" if verify_wait == scan_wait else "扫码冷却至"
-            facts.append([label_wait, _resume_time(scan_wait)])
+        if limits and meta["available"]:
+            hint = "B 站要求暂缓请求，倒计时结束后可重试。"
+            if state == "valid":
+                hint += "已保留本机登录，无需清除。"
+            for item in limits:
+                prefix = ""
+                if len(limits) > 1:
+                    prefix = "扫码" if item is passport else "核验"
+                facts.append([prefix + "限制来源", item.detail])
+                facts.append([prefix + item.label + "至", _resume_time(item.wait)])
         if state == "valid":
             facts.append(["登录时间", _date(meta["authorized_at"])])
             if kind == "web":
@@ -168,7 +185,9 @@ def _credentials(waits: dict[str, int]):
                         "核验登录",
                         kind,
                         account.revision,
-                        retry_after=max(verify_wait, meta["verify_wait"]),
+                        retry_after=max(
+                            verify.wait if verify else 0, meta["verify_wait"]
+                        ),
                     )
                 )
             facts.append(["续期", "自动续期" if meta["refreshable"] else "需扫码"])
@@ -252,7 +271,7 @@ def _sleep_settings():
     }
 
 
-def _source(cur, sub, waiting):
+def _source(cur, sub, waiting, standby: set[tuple[int, str]]):
     kind = CHANNEL[cur.channel]
     state = CHANNEL_STATUS.get(cur.state, "暂不可用")
     tone = "warn" if cur.failures else "good" if cur.verified else "info"
@@ -263,18 +282,24 @@ def _source(cur, sub, waiting):
     interval = {
         "app": "APP_INTERVAL",
         app_api.VIDEO: "APP_INTERVAL",
-        app_api.SEASON: "APP_INTERVAL",
         "feed": "FEED_INTERVAL",
     }.get(cur.channel)
     if interval and setting(interval) <= 0:
         state, tone = "已关闭", "muted"
-    elif cur.channel in (app_api.VIDEO, app_api.SEASON) and not app_configured():
+    elif cur.channel == app_api.VIDEO and not app_configured():
         state, tone = "签名不可用", "warn"
     elif (
-        cur.channel in ("web", "feed", "app")
+        cur.channel in ("web", "video", "feed", "app")
         and not accounts["app" if cur.channel == "app" else "web"].current
     ):
         state, tone = "需登录", "warn"
+    elif (cur.source_id, cur.channel) in standby and not cur.failures:
+        state, tone = "备源待命", "info"
+        hint = (
+            "Web 主源运行正常，备源待命中；主源异常或冷却时自动接管。"
+            if cur.channel == "app"
+            else "App 投稿主源运行正常，Web 备源待命中；主源异常或关闭时自动接管。"
+        )
     elif cur.channel == "feed" and cur.state == "empty" and not cur.failures:
         tone = "info"
         hint = "本次关注流为空，保留上次核实时间，按正常间隔再查。"
@@ -491,7 +516,7 @@ async def _bindings(query, params, page):
 
 async def _rows(tab, page, q, flag, bots, params, *, enabled):
     if tab == "accounts":
-        return _credentials(await cooldowns("login", "api")), 1, 2
+        return _credentials(auth_cooldowns("login", "tv", "verify")), 1, 2
     if tab == "sleep":
         return [_sleep_settings()], 1, 1
     match = BiliSub.filter(uname__icontains=q)
@@ -565,7 +590,33 @@ async def _rows(tab, page, q, flag, bots, params, *, enabled):
             *fields, "amount"
         ):
             waiting[sid, identity][reason] = n
-    return [_source(r, subs.get(r.source_id), waiting) for r in entries], page, count
+    standby: set[tuple[int, str]] = set()
+    backup_ids = list(
+        {r.source_id for r in entries if r.channel in ("app", "video") and r.source_id}
+    )
+    if backup_ids:
+        now = int(time.time())
+        period = limit("CHECK_TIME", 1, 1440) * 60
+        fresh_window = max(int(period * _time_factor() * 4), 3600)
+        primaries = await BiliCursor.filter(
+            source_id__in=backup_ids, channel__in=["web", app_api.VIDEO]
+        ).only("source_id", "channel", "verified", "failures")
+        for p in primaries:
+            if not p.verified or p.failures or now - p.verified >= fresh_window:
+                continue
+            if p.channel == "web" and accounts["web"].current:
+                standby.add((p.source_id, "app"))
+            elif (
+                p.channel == app_api.VIDEO
+                and setting("APP_INTERVAL") > 0
+                and app_configured()
+            ):
+                standby.add((p.source_id, "video"))
+    return (
+        [_source(r, subs.get(r.source_id), waiting, standby) for r in entries],
+        page,
+        count,
+    )
 
 
 def _metric(label, value, tab, icon, shade, flag=""):
@@ -613,11 +664,21 @@ async def panel(params: dict, session: str):
         notices.append("登录 Web 后可核对空间动态并启用关注流。")
     if tab == "sources":
         domains = {"api": "Web API", "app": "App", "live": "直播"}
-        waits = await cooldowns(*domains, collecting=True)
-        for group, wait in waits.items():
-            notices.append(f"{domains[group]} 采集暂缓至 {_resume_time(wait)}。")
+        waits = await cooldowns(*domains)
+        for group, pause in waits.items():
+            notices.append(
+                f"{domains[group]} 采集暂缓至 {_resume_time(pause.wait)}"
+                f"（{pause.label} · {pause.detail}）。"
+            )
+        for group in ("api", "app"):
+            if group in waits:
+                continue
+            if slow_start(group):
+                notices.append(f"{domains[group]} 冷却恢复探路中，每轮仅放行 1 条。")
+            elif not budget_available(group):
+                notices.append(f"{domains[group]} 已达本轮速率上限，剩余任务自动顺延。")
         if "api" not in waits and accounts["web"].verifying:
-            notices.append("正在处理 Web 登录，同域采集暂缓。")
+            notices.append("正在核验 Web 登录，同域采集暂缓。")
 
     return {
         "badge": "OneBot V11",

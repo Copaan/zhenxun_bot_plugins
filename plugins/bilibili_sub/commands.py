@@ -1,5 +1,7 @@
 """聊天仅管理当前会话的添加、查看和删除；详细设置及账号授权在管理页处理。"""
 
+import asyncio
+
 from arclet.alconna import CommandMeta
 from nonebot.adapters import Bot, Event
 from nonebot.adapters.onebot.v11 import MessageSegment
@@ -114,16 +116,29 @@ async def _choose(
     return candidates[int(answer) - 1]
 
 
+async def _resolve_entry(value: str, kind: str, *, enrich: bool) -> list[Source]:
+    """单条按 UID 添加时顺手补全名称与头像，超时或受限时静默回退直接录入。"""
+    if enrich and kind in ("auto", "up", "live") and ID.fullmatch(value):
+        try:
+            return await asyncio.wait_for(resolve(value, kind, verify=True), timeout=3)
+        except (Unavailable, InvalidAction, asyncio.TimeoutError):
+            pass
+    return await resolve(value, kind)
+
+
 async def _add(bot: Bot, target: str, user: str, items: tuple[str, ...]) -> str:
     kind, values, mention = _parse(items)
     _, mode, peer = destination(target)
     results = []
     has_dynamic = False
     added = False
+    enrich = len(values) == 1
     for index, value in enumerate(values, 1):
         prefix = f"{index}. " if len(values) > 1 else ""
         try:
-            src = await _choose(await resolve(value, kind), bot, (target, user))
+            src = await _choose(
+                await _resolve_entry(value, kind, enrich=enrich), bot, (target, user)
+            )
             settings = defaults(src)
             if mention and mode == "group":
                 settings.update({"at_" + k: v for k, v in settings.items()})
@@ -150,10 +165,12 @@ async def _add(bot: Bot, target: str, user: str, items: tuple[str, ...]) -> str:
         else:
             results.append("本次订阅类型已开启全体提醒。")
     if has_dynamic:
-        from .auth import web
+        from .auth import app, web
 
-        if not web.current:
-            results.append("请在 WebUI 登录 B 站以启用网页动态采集。")
+        if not web.current and not app.current:
+            results.append("请在 WebUI 登录 B 站以启用动态采集。")
+        elif not web.current:
+            results.append("当前仅使用 App 备源，登录 Web 可启用实时空间与关注流。")
     return "\n".join(results)
 
 

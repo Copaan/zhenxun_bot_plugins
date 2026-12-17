@@ -1,46 +1,84 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="{{ 'night' if night else '' }}">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: file:; font-src file:">
 <style>
+@font-face {
+  font-family: "AlibabaHealthFont2";
+  src: url("{{ asset('fonts/AlibabaHealthFont2.0CN-85B.ttf') }}");
+  font-weight: 700;
+}
 * { box-sizing:border-box }
-body { margin:0; padding:22px; color:#302e4a; font:18px/1.45 "Microsoft YaHei","Noto Sans CJK SC",sans-serif;
-       background:radial-gradient(#ffffffa6 1.6px,transparent 1.8px) 0 0/13px 13px,linear-gradient(135deg,#ffdce6,#daf1ff) }
-article { border-radius:22px; padding:24px 26px; background:#fff; box-shadow:0 5px 10px #392b4410 }
+html {
+  --bg:#fdeef3; --paper:#fff; --ink:#3a2a33; --sub:#735d6c; --line:#efdfeb;
+  --border:transparent; --shadow:0 5px 15px rgba(173,20,87,.09); --dots:rgba(222,109,153,.14);
+  --id-fg:#a83358; --id-bg:#fff0f5; --avatar-bg:#ffe8ee; --cover-fg:#306893; --cover-bg:#e1f1ff;
+  --tag-fg:#236da6; --tag-bg:#eaf5ff; --all-fg:#ae325c; --all-bg:#ffebf1;
+  --muted-fg:#67667a; --muted-bg:#f4f3fa; --bar-up:#f47798; --bar-anime:#67b8f2;
+  --tv-stroke:#3a2a33; --tv-body:#92d8ff; --tv-screen:#fff;
+}
+html.night {
+  --bg:#15131c; --paper:#211d2d; --ink:#f5eff8; --sub:#b9acc9; --line:#352c45;
+  --border:#3a324b; --shadow:none; --dots:rgba(240,136,182,.11);
+  --id-fg:#ffa1c6; --id-bg:#38263d; --avatar-bg:#33273d; --cover-fg:#94d6ff; --cover-bg:#243347;
+  --tag-fg:#94d6ff; --tag-bg:#243347; --all-fg:#ff9aab; --all-bg:#472638;
+  --muted-fg:#b4a9c4; --muted-bg:#2d273b; --bar-up:#f06292; --bar-anime:#7fe3d4;
+  --tv-stroke:#e9e3ef; --tv-body:#4d7ea8; --tv-screen:#1b1826;
+}
+html,body { margin:0; background:var(--bg) }
+body {
+  padding:22px; color:var(--ink);
+  font:18px/1.45 "AlibabaHealthFont2","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+  background-image:radial-gradient(var(--dots) 1.4px,transparent 1.6px);
+  background-size:14px 14px;
+}
+article {
+  border-radius:22px; padding:24px 26px; background:var(--paper);
+  border:1px solid var(--border); box-shadow:var(--shadow);
+}
 header,footer,section,aside { display:flex; align-items:center }
 header { gap:13px; margin-bottom:22px }
 h1,h2,p { margin:0 }
 h1 { font-size:29px; letter-spacing:1px }
-h2 { display:flex; gap:8px; align-items:center; font-size:19px; color:#575573; padding:7px 0 }
-h2::before { content:""; width:6px; height:18px; border-radius:6px; background:#f47798 }
-h2.anime::before { background:#73b6f8 }
-header span,footer span { margin-left:auto; font-size:17px; color:#74728b }
-section { gap:14px; padding:15px 0; border-top:1px solid #eeedf5 }
+h2 { display:flex; gap:8px; align-items:center; font-size:19px; color:var(--sub); padding:7px 0 }
+h2::before { content:""; width:6px; height:18px; border-radius:6px; background:var(--bar-up) }
+h2.anime::before { background:var(--bar-anime) }
+header span,footer span { margin-left:auto; font-size:17px; color:var(--sub) }
+section { gap:14px; padding:15px 0; border-top:1px solid var(--line) }
 section + h2 { margin-top:12px }
-b { display:block; flex:none; min-width:56px; text-align:center; color:#a83358; background:#fff0f5;
-    font-size:19px; padding:6px; border-radius:10px; font-variant-numeric:tabular-nums }
-img,i { flex:none; width:56px; height:56px; border-radius:50%; background:#ffe8ee; object-fit:cover;
-        display:grid; place-content:center; color:#a83358; font:600 24px "Microsoft YaHei",sans-serif }
-.cover { height:72px; border-radius:9px; background:#e1f1ff; color:#306893 }
+b {
+  display:block; flex:none; min-width:56px; text-align:center;
+  color:var(--id-fg); background:var(--id-bg);
+  font-size:19px; padding:6px; border-radius:10px; font-variant-numeric:tabular-nums;
+}
+img,i {
+  flex:none; width:56px; height:56px; border-radius:50%; background:var(--avatar-bg);
+  object-fit:cover; display:grid; place-content:center; color:var(--id-fg);
+  font:600 24px "AlibabaHealthFont2","Microsoft YaHei",sans-serif;
+}
+.cover { height:72px; border-radius:9px; background:var(--cover-bg); color:var(--cover-fg) }
 div { flex:1; min-width:0 }
 strong,p { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 strong { font-size:21px }
-p { font-size:16px; color:#716f88; margin-top:3px }
+p { font-size:16px; color:var(--sub); margin-top:3px }
 aside { flex-wrap:wrap; justify-content:flex-end; max-width:228px; gap:5px }
-em { font-style:normal; padding:4px 9px; font-size:16px; color:#316183; background:#eaf5ff; border-radius:8px }
-em.all { color:#ae325c; background:#ffebf1 }
-em.muted { color:#67667a; background:#f4f3fa }
-footer { border-top:2px dashed #eeedf5; padding-top:18px; margin-top:6px; font-size:17px; color:#67667a }
+em {
+  font-style:normal; padding:4px 9px; font-size:16px;
+  color:var(--tag-fg); background:var(--tag-bg); border-radius:8px;
+}
+em.all { color:var(--all-fg); background:var(--all-bg) }
+em.muted { color:var(--muted-fg); background:var(--muted-bg) }
+footer { border-top:2px dashed var(--line); padding-top:18px; margin-top:6px; font-size:17px; color:var(--sub) }
 </style>
 </head>
 <body>
 <article>
   <header>
-    <svg viewBox="0 0 54 48" width="49" height="44" fill="none" stroke="#302e4a" stroke-width="3" stroke-linecap="round">
+    <svg viewBox="0 0 54 48" width="49" height="44" fill="none" stroke="var(--tv-stroke)" stroke-width="3" stroke-linecap="round">
       <path d="M21 13 13 4M33 13 41 4M14 40v4m26-4v4"/>
-      <rect x="3" y="12" width="48" height="30" rx="8" fill="#92d8ff"/>
-      <rect x="9" y="17" width="36" height="20" rx="5" fill="white" stroke-width="2"/>
+      <rect x="3" y="12" width="48" height="30" rx="8" fill="var(--tv-body)"/>
+      <rect x="9" y="17" width="36" height="20" rx="5" fill="var(--tv-screen)" stroke-width="2"/>
       <path d="M17 24v5m20-5v5m-13 0q3 5 6 0"/>
     </svg>
     <h1>B站订阅列表</h1><span>共 {{ total }} 条</span>

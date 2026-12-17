@@ -24,7 +24,14 @@ from zhenxun.services.log import logger
 
 from .channels import InvalidAction, Unavailable, number, require
 from .config import DATA_DIR
-from .network import COOKIES, PASSPORT, SITE, lookup, request, web_login_wait
+from .network import (
+    COOKIES,
+    PASSPORT,
+    SITE,
+    auth_cooldowns,
+    lookup,
+    request,
+)
 from .subscriptions import enabled_profile, instance_active
 
 WEB = PASSPORT + "/x/passport-login/web/"
@@ -124,11 +131,16 @@ def _vault() -> Fernet:
     key = os.getenv("ZX_BILI_STORAGE_KEY")
     if key:
         return Fernet(key.encode())
+    DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = DATA_DIR / ".identity"
     if not path.exists():
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as out:
-            out.write(Fernet.generate_key())
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, "wb") as out:
+                out.write(Fernet.generate_key())
     return Fernet(path.read_bytes())
 
 
@@ -146,10 +158,15 @@ def _save(path: Path, data: dict):
         Path(tmp).unlink(missing_ok=True)
 
 
-async def _verify_web(uid: int, cookies: dict, valid):
+async def _verify_web(uid: int, cookies: dict, valid, *, background: bool = False):
     """核对 Web 登录账号，不把网络错误或响应格式变化当作掉线。"""
     info = await lookup(
-        "/x/web-interface/nav", {}, cookies=cookies, valid=valid, verify_login=True
+        "/x/web-interface/nav",
+        {},
+        cookies=cookies,
+        valid=valid,
+        verify_login=True,
+        background=background,
     )
     if type(info.get("isLogin")) is not bool:
         raise Unavailable("schema", status=200, code=0)
@@ -181,9 +198,9 @@ def _web_grant(cookies, token, url=None) -> dict:
     }
 
 
-async def _verified_web(grant: dict, valid) -> dict:
+async def _verified_web(grant: dict, valid, *, background: bool = False) -> dict:
     """仅在服务端确认账号与凭据一致后生成可保存的登录信息。"""
-    await _verify_web(grant["uid"], grant["cookies"], valid)
+    await _verify_web(grant["uid"], grant["cookies"], valid, background=background)
     return {**grant, "verified_at": int(time.time())}
 
 
@@ -210,15 +227,14 @@ def _app_credentials(data: dict) -> dict:
 
 
 async def _refresh_web(current: dict, valid):
-    if wait := await web_login_wait():
-        raise Unavailable("paused", wait)
     cookies = current["cookies"]
-    check, _ = await request(WEB + "cookie/info", cookies=cookies, valid=valid)
+    check, _ = await request(
+        WEB + "cookie/info", cookies=cookies, valid=valid, background=True
+    )
     info = check.get("data")
     if not isinstance(info, dict) or type(info.get("refresh")) is not bool:
         raise Unavailable("schema")
     if not info["refresh"]:
-        await _verify_web(current["uid"], cookies, valid)
         return None
     require(current["refresh"], "login")
     public_key = serialization.load_pem_public_key(RSA_KEY)
@@ -230,7 +246,11 @@ async def _refresh_web(current: dict, valid):
         padding.OAEP(mgf=padding.MGF1(algo), algorithm=algo, label=None),
     ).hex()
     raw, _ = await request(
-        SITE + "/correspond/1/" + path, cookies=cookies, html=True, valid=valid
+        SITE + "/correspond/1/" + path,
+        cookies=cookies,
+        html=True,
+        valid=valid,
+        background=True,
     )
     match = re.search(r'<div\s+id="1-name"\s*>([^<]+)</div>', raw)
     if not match:
@@ -240,6 +260,7 @@ async def _refresh_web(current: dict, valid):
         cookies=cookies,
         valid=valid,
         post=True,
+        background=True,
         form={
             "source": "main_web",
             "refresh_csrf": match[1].strip(),
@@ -249,7 +270,7 @@ async def _refresh_web(current: dict, valid):
     )
     require(new.get("SESSDATA") and new.get("bili_jct"), "refresh")
     grant = _web_grant(cookies | new, _secret(doc["data"]["refresh_token"]))
-    return await _verified_web(grant, valid)
+    return await _verified_web(grant, valid, background=True)
 
 
 def _login_issue(stage: str, error: Unavailable) -> str:
@@ -324,7 +345,9 @@ class Account:
         self._check_at = 0
         self._error = ""
         self._verified_at = 0
+        self._start_after = 0.0
         self._manual_after = 0.0
+        self._verifying = False
         self._last_issue = ""
         self._version = 0
         self.revision = secrets.token_hex(12)
@@ -362,6 +385,7 @@ class Account:
         self._data = data
         self._error = ""
         self._verified_at = data.get("verified_at", 0)
+        self._start_after = 0.0
         self._manual_after = 0.0
         self._last_issue = ""
         self._version += 1
@@ -385,6 +409,7 @@ class Account:
             "available": self.kind == "web" or app_configured(),
             "authorized_at": data.get("authorized_at", 0),
             "verified_at": self._verified_at or data.get("verified_at", 0),
+            "start_wait": max(0, ceil(self._start_after - time.monotonic())),
             "verify_wait": max(0, ceil(self._manual_after - time.monotonic())),
             "renewed_at": data.get("renewed_at", 0),
             "last_issue": self._last_issue,
@@ -429,9 +454,8 @@ class Account:
 
     @property
     def verifying(self) -> bool:
-        """在途授权和有效的扫码会话优先于同域采集。"""
-        scan = self._login
-        return self._lock.locked() or bool(scan and scan.deadline > time.monotonic())
+        """仅在实际请求 Web 账号核验接口时让后台采集避让。"""
+        return self._verifying
 
     async def start(self, owner: str) -> tuple[str, bytes, int]:
         """每种授权一次只保留一份短时挑战。替换授权前保留仍有效的旧登录。"""
@@ -440,20 +464,27 @@ class Account:
             raise InvalidAction("已有进行中的授权操作，请稍后重试。")
         if self._login and self._login.pending is not None:
             raise InvalidAction("手机已确认，请先完成账号核验或取消本次登录。")
+        if self._start_after > time.monotonic():
+            wait = max(1, ceil(self._start_after - time.monotonic()))
+            raise InvalidAction(f"操作过于频繁，请 {wait} 秒后再申请二维码。")
         async with self._lock:
             self._version += 1
             version = self._version
             if not await enabled_profile():
                 raise InvalidAction("插件已停用。")
-            if self.kind == "web" and (wait := await web_login_wait()):
-                issue = f"Web 登录接口冷却中，{wait} 秒后可重新申请二维码。"
+            scope = "login" if self.kind == "web" else "tv"
+            if pause := auth_cooldowns(scope).get(scope):
+                name = "Web" if self.kind == "web" else "App"
+                issue = f"{name} 登录接口冷却中，{pause.wait} 秒后可重新申请二维码。"
                 logger.warning(f"B站订阅未出码：{issue}")
                 raise InvalidAction(issue)
             if version != self._version or not instance_active():
                 raise InvalidAction("本次登录已取消，请重新申请。")
             self._login = None
             try:
-                return await self._generate(owner, version)
+                result = await self._generate(owner, version)
+                self._start_after = time.monotonic() + 5
+                return result
             except Unavailable as error:
                 issue = _login_issue("申请二维码", error)
                 logger.warning(f"B站订阅 {self.kind} {issue}")
@@ -485,6 +516,7 @@ class Account:
 
     def cancel(self, owner: str, nonce: str):
         if self._login and self._login.owner == owner and self._login.nonce == nonce:
+            self._version += 1
             self._login = None
 
     async def _accepts(self, scan: Challenge) -> bool:
@@ -575,7 +607,11 @@ class Account:
                 credentials = scan.pending
                 if self.kind == "web":
                     stage = "核验 Web 账号"
-                    credentials = await _verified_web(credentials, valid)
+                    self._verifying = True
+                    try:
+                        credentials = await _verified_web(credentials, valid)
+                    finally:
+                        self._verifying = False
                 if not await self._accepts(scan):
                     return {"state": "expired"}
                 stage = "保存授权"
@@ -595,18 +631,15 @@ class Account:
                 )
                 if error.wait and self.kind == "web" and scan.pending is not None:
                     skipped = error.reason == "paused"
-                    # 上游秒数按整秒向上落库，核验至少还需留出一次往返时间。
                     wait = error.wait if skipped else error.wait + 1
-                    if (skipped or transient) and (
-                        time.monotonic() + max(6, wait) + 3 < scan.deadline
-                    ):
+                    if time.monotonic() + max(3, wait) + 3 < scan.deadline:
                         return scan.defer(
-                            "账号核验接口冷却中，无需重新扫码。",
+                            "账号核验接口要求稍候，无需重新扫码。",
                             wait=wait,
                             skipped=skipped,
                         )
-                    issue += "本次授权未保存，请在冷却结束后重新扫码。"
-                if not error.wait and transient:
+                    issue += "本次授权未保存，请关闭弹窗后重试。"
+                elif not error.wait and transient:
                     return scan.defer(issue)
                 logger.warning(f"B站订阅 {self.kind} {issue}")
                 self.cancel(owner, nonce)
@@ -630,6 +663,7 @@ class Account:
         self._data = {}
         self._error = ""
         self._verified_at = 0
+        self._start_after = 0.0
         self._manual_after = 0.0
         self._last_issue = ""
         self.revision = secrets.token_hex(12)
@@ -643,11 +677,14 @@ class Account:
         if self._login or self._lock.locked():
             raise InvalidAction("正在处理授权，请稍后再试。")
         if self._manual_after > time.monotonic():
-            raise InvalidAction("刚刚已请求过核验，请稍后再试。")
+            wait = max(1, ceil(self._manual_after - time.monotonic()))
+            raise InvalidAction(f"刚刚已核验过，请 {wait} 秒后再试。")
         async with self._lock:
-            if wait := await web_login_wait(verify_only=True):
-                raise InvalidAction(f"Web 账号核验接口冷却中，{wait} 秒后可重试。")
-            self._manual_after = time.monotonic() + 60
+            if pause := auth_cooldowns("verify").get("verify"):
+                raise InvalidAction(
+                    f"Web 账号核验接口冷却中，{pause.wait} 秒后可重试。"
+                )
+            self._verifying = True
             try:
                 await _verify_web(old["uid"], old["cookies"], lambda: self._data is old)
                 require(
@@ -659,6 +696,9 @@ class Account:
                 elif self._data is old:
                     self._last_issue = err.label
                 raise
+            finally:
+                self._verifying = False
+            self._manual_after = time.monotonic() + 5
             self._verified_at = int(time.time())
             self._last_issue = ""
 
@@ -690,6 +730,7 @@ class Account:
                     doc, _ = await request(
                         PASSPORT + "/api/v2/oauth2/refresh_token",
                         post=True,
+                        background=True,
                         valid=lambda: self._data is old and self._compatible(old),
                         form=signed_params(
                             access_key=old["access"], refresh_token=old["refresh"]
@@ -709,6 +750,7 @@ class Account:
                     await request(
                         WEB + "confirm/refresh",
                         post=True,
+                        background=True,
                         cookies=new["cookies"],
                         valid=lambda: self._data is new,
                         form={

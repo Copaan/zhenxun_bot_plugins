@@ -1,14 +1,18 @@
 """固定站点的只读访问和授权请求。冷却时间与内容进度分开保存。"""
 
 import asyncio
-from collections import defaultdict
+from collections import defaultdict, deque
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+from hashlib import md5
 import json
 from math import ceil
+from pathlib import Path
+import random
 import re
 import time
 from typing import Literal, overload
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 
@@ -16,7 +20,7 @@ from zhenxun.services.log import logger
 from zhenxun.services.network_proxy import ProxyPolicyError, proxy_runtime
 
 from .channels import Unavailable, require
-from .config import MODULE
+from .config import DATA_DIR, MODULE
 from .model import BiliCursor
 from .subscriptions import enabled_profile
 
@@ -27,21 +31,113 @@ PASSPORT = "https://passport.bilibili.com"
 SITE = "https://www.bilibili.com"
 SHORT = "https://b23.tv"
 MAX_BYTES = 3 * 1024 * 1024
-API_RECOVERY_SECONDS = 30
+LOCAL_DELAYS = (300, 900, 1800)
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+# 登录与核验仅保留内存态平台等待，不写入采集域的持久化本地退避。
+_AUTH_SCOPES = ("login", "tv", "verify")
+_DOMAINS = {"verify": "api", "tv": "login"}
+_BUDGETS = {"api": (10, 220), "app": (15, 360)}
+_SLOW_START_SECONDS = 300
+_BUVID_TTL = 7 * 86400
 COOKIES = ("SESSDATA", "DedeUserID", "bili_jct", "buvid3", "buvid4")
 _locks = defaultdict(asyncio.Lock)
-_next = {}
+_next: dict[str, float] = {}
+_history: dict[str, deque[float]] = defaultdict(deque)
+_slow_until: dict[str, float] = {}
+_slow_ok: dict[str, int] = defaultdict(int)
+_auth_waits: dict[str, tuple[float, str]] = {}
+_buvid: dict[str, str] = {}
+_buvid_until = 0.0
+_buvid_fetched_at = 0.0
+_buvid_lock = asyncio.Lock()
+_session: aiohttp.ClientSession | None = None
+_session_key: tuple = ()
+_session_lock = asyncio.Lock()
+_MIXIN_KEY_ENC_TAB = (
+    46,
+    47,
+    18,
+    2,
+    53,
+    8,
+    23,
+    32,
+    15,
+    50,
+    10,
+    31,
+    58,
+    3,
+    45,
+    35,
+    27,
+    43,
+    5,
+    49,
+    33,
+    9,
+    42,
+    19,
+    29,
+    28,
+    14,
+    39,
+    12,
+    38,
+    41,
+    13,
+    37,
+    48,
+    7,
+    16,
+    24,
+    55,
+    40,
+    61,
+    26,
+    17,
+    0,
+    1,
+    60,
+    51,
+    30,
+    4,
+    22,
+    25,
+    54,
+    21,
+    56,
+    59,
+    6,
+    63,
+    57,
+    62,
+    11,
+    36,
+    20,
+    34,
+    44,
+    52,
+)
+_wbi_key = ""
+_wbi_until = 0.0
+_wbi_lock = asyncio.Lock()
 _SOURCES = {
     "/x/polymer/web-dynamic/v1/feed/all": "关注流",
     "/x/polymer/web-dynamic/v1/feed/space": "Web 空间",
     "/x/polymer/web-dynamic/v1/detail": "动态详情",
-    "/x/series/recArchivesByKeywords": "Web 投稿",
+    "/x/space/wbi/arc/search": "Web 投稿",
     "/x/web-interface/nav": "Web 账号核验",
     "/x/web-interface/card": "用户资料",
     "/x/web-interface/search/type": "番剧搜索",
     "/x/web-interface/view": "视频详情",
     "/pgc/view/web/season": "Web 番剧",
     "/pgc/view/v2/app/season": "App 番剧",
+    "/pgc/review/user": "番剧资料",
     "/pgc/web/timeline": "番剧日历",
     "/x/v2/space/archive/cursor": "App 投稿",
     "/x/v2/space": "App 资料",
@@ -71,7 +167,7 @@ def check_code(code, retry=0, *, http=False, scan=False):
     if code == (200 if http else 0):
         return
     if code in (412, 429, 403, -352, -412, -509, -403):
-        reason, retry = "denied", max(1800, retry)
+        reason = "denied"
     elif code in (401, -101, -111, -4001):
         reason = "login"
     elif scan and code > 0 and not retry:
@@ -108,73 +204,446 @@ def _login_trace(valid) -> aiohttp.TraceConfig:
     return trace
 
 
-async def cooldowns(*groups: str, collecting: bool = False) -> dict[str, int]:
-    """读取各域剩余秒数；API 恢复后的前 30 秒留给交互核验。"""
-    rows = await BiliCursor.filter(
-        source_id=0, channel__in=[f"pause_{group}" for group in groups]
-    ).values_list("channel", "due")
+@dataclass(frozen=True)
+class Cooldown:
+    """本轮等待时间与可展示的限制原因。"""
+
+    wait: int
+    label: str
+    detail: str
+
+
+def _headers(origin: str) -> dict[str, str]:
+    """按目标域组装常规浏览器请求头。"""
+    base = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Referer": "https://space.bilibili.com/" if origin == API else SITE + "/",
+    }
+    if origin == API:
+        base.update(
+            {
+                "Origin": "https://space.bilibili.com",
+                "Sec-Fetch-Site": "same-site",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Dest": "empty",
+            }
+        )
+    return base
+
+
+async def _get_session() -> aiohttp.ClientSession:
+    """复用标准连接池以保持长连接，代理策略或事件循环变化时自动重建。"""
+    global _session, _session_key
+    policy = proxy_runtime.policy_snapshot()
+    key = (
+        id(asyncio.get_running_loop()),
+        policy.mode,
+        policy.proxy,
+        policy.bypass,
+    )
+    if _session is not None and not _session.closed and _session_key == key:
+        return _session
+    async with _session_lock:
+        if _session is not None and not _session.closed and _session_key == key:
+            return _session
+        old = _session
+        _session = aiohttp.ClientSession(
+            cookie_jar=aiohttp.DummyCookieJar(),
+            trust_env=False,
+            connector=aiohttp.TCPConnector(limit=8, ttl_dns_cache=300),
+            timeout=aiohttp.ClientTimeout(total=15, connect=6),
+        )
+        _session_key = key
+        if old is not None and not old.closed:
+            await old.close()
+        return _session
+
+
+async def close_session():
+    """关闭复用的 HTTP 会话连接池。"""
+    global _session, _session_key
+    async with _session_lock:
+        old = _session
+        _session = None
+        _session_key = ()
+        if old is not None and not old.closed:
+            await old.close()
+
+
+def _load_disk_buvid() -> dict[str, str]:
+    path = DATA_DIR / "buvid.json"
+    try:
+        if not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        updated = data.get("updated", 0)
+        if not isinstance(updated, int | float) or time.time() - updated > _BUVID_TTL:
+            return {}
+        found = {}
+        for key in ("buvid3", "buvid4"):
+            val = data.get(key)
+            if (
+                isinstance(val, str)
+                and 0 < len(val) <= 256
+                and val.isascii()
+                and val.isprintable()
+            ):
+                found[key] = val
+        return found
+    except Exception:
+        return {}
+
+
+def _save_disk_buvid(values: dict[str, str]):
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        path = DATA_DIR / "buvid.json"
+        payload = json.dumps({**values, "updated": int(time.time())})
+        path.write_text(payload, encoding="utf-8")
+    except Exception:
+        pass
+
+
+async def _ensure_buvid() -> dict[str, str]:
+    """按需加载并持久化公开设备指纹 Cookie，重启后保持稳定，失败时静默降级。"""
+    global _buvid, _buvid_until, _buvid_fetched_at
+    now = time.monotonic()
+    if now < _buvid_until:
+        return _buvid
+    async with _buvid_lock:
+        now = time.monotonic()
+        if now < _buvid_until:
+            return _buvid
+        if not _buvid and (cached := _load_disk_buvid()):
+            _buvid = cached
+            _buvid_until = now + 86400
+            _buvid_fetched_at = now
+            return _buvid
+        try:
+            async with proxy_runtime.request_scope(owner=MODULE):
+                session = await _get_session()
+                async with session.get(
+                    API + "/x/frontend/finger/spi",
+                    headers=_headers(SITE),
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=8, connect=4),
+                ) as response:
+                    if response.status == 200:
+                        doc = await response.json(content_type=None)
+                        data = doc.get("data") if isinstance(doc, dict) else None
+                        if isinstance(data, dict):
+                            found = {}
+                            for key, field in (("buvid3", "b_3"), ("buvid4", "b_4")):
+                                val = data.get(field)
+                                if (
+                                    isinstance(val, str)
+                                    and 0 < len(val) <= 256
+                                    and val.isascii()
+                                    and val.isprintable()
+                                ):
+                                    found[key] = val
+                            if found:
+                                _buvid = found
+                                _buvid_until = time.monotonic() + 86400
+                                _buvid_fetched_at = time.monotonic()
+                                _save_disk_buvid(found)
+                                return _buvid
+        except Exception:
+            pass
+        _buvid_until = time.monotonic() + 300
+        return _buvid
+
+
+def _invalidate_wbi():
+    """遇到 -352 风控时主动失效 WBI 密钥缓存，必要时一并刷新设备指纹。"""
+    global _wbi_until, _buvid_until
+    _wbi_until = 0.0
+    if time.monotonic() - _buvid_fetched_at > 600:
+        _buvid_until = 0.0
+
+
+def budget_available(scope: str) -> bool:
+    """检查采集域的每分钟和每小时软预算，超限时自然延后而不报错。"""
+    limits = _BUDGETS.get(scope)
+    if not limits:
+        return True
+    per_min, per_hour = limits
+    now = time.monotonic()
+    bucket = _history[scope]
+    while bucket and now - bucket[0] > 3600:
+        bucket.popleft()
+    if len(bucket) >= per_hour:
+        return False
+    recent = sum(1 for ts in reversed(bucket) if now - ts <= 60)
+    return recent < per_min
+
+
+def _record_hit(scope: str):
+    if scope not in _BUDGETS:
+        return
+    now = time.monotonic()
+    bucket = _history[scope]
+    while bucket and now - bucket[0] > 3600:
+        bucket.popleft()
+    bucket.append(now)
+
+
+def slow_start(scope: str) -> bool:
+    """检查采集域是否处于冷却恢复后的慢启动观察期。"""
+    until = _slow_until.get(scope, 0.0)
+    if until and time.monotonic() >= until:
+        _slow_until.pop(scope, None)
+        _slow_ok.pop(scope, None)
+        return False
+    return bool(until)
+
+
+def _pace(scope: str, group: str) -> float:
+    """采集请求使用随机间隔避免固定节拍，登录交互保持低延迟。"""
+    if scope in _AUTH_SCOPES:
+        return random.uniform(0.6, 1.0)
+    if group == "api":
+        return random.uniform(1.8, 3.8)
+    if group in ("app", "live"):
+        return random.uniform(1.0, 2.2)
+    return random.uniform(0.8, 1.5)
+
+
+async def buvid_cookies() -> dict[str, str]:
+    """返回当前缓存的公开设备指纹 Cookie。"""
+    return dict(await _ensure_buvid())
+
+
+async def _ensure_wbi_key(*, cookies=None) -> str:
+    """获取并缓存 Web WBI 签名密钥，失败时静默降级。"""
+    global _wbi_key, _wbi_until
+    now = time.monotonic()
+    if now < _wbi_until and _wbi_key:
+        return _wbi_key
+    if now < _wbi_until:
+        return ""
+    async with _wbi_lock:
+        now = time.monotonic()
+        if now < _wbi_until:
+            return _wbi_key
+        sent = dict(cookies) if cookies else {}
+        if "buvid3" not in sent:
+            for k, v in (await _ensure_buvid()).items():
+                sent.setdefault(k, v)
+        try:
+            async with proxy_runtime.request_scope(owner=MODULE):
+                session = await _get_session()
+                async with session.get(
+                    API + "/x/web-interface/nav",
+                    headers=_headers(SITE),
+                    cookies=sent,
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=8, connect=4),
+                ) as response:
+                    if response.status == 200:
+                        doc = await response.json(content_type=None)
+                        wbi = (
+                            ((doc.get("data") or {}).get("wbi_img"))
+                            if isinstance(doc, dict)
+                            else None
+                        )
+                        if isinstance(wbi, dict):
+                            img = wbi.get("img_url")
+                            sub = wbi.get("sub_url")
+                            if isinstance(img, str) and isinstance(sub, str):
+                                raw = (
+                                    Path(urlsplit(img).path).stem
+                                    + Path(urlsplit(sub).path).stem
+                                )
+                                if len(raw) >= 64:
+                                    _wbi_key = "".join(
+                                        raw[i] for i in _MIXIN_KEY_ENC_TAB
+                                    )[:32]
+                                    _wbi_until = time.monotonic() + 21600
+                                    return _wbi_key
+        except Exception:
+            pass
+        _wbi_until = time.monotonic() + 300
+        return _wbi_key
+
+
+async def wbi_params(params: dict, *, cookies=None) -> dict:
+    """为 Web API 参数附加 wts 和 w_rid 签名。"""
+    key = await _ensure_wbi_key(cookies=cookies)
+    if not key:
+        return dict(params)
+    cleaned = {}
+    for k, v in sorted({**params, "wts": str(int(time.time()))}.items()):
+        text_val = re.sub(r"[!'()*]", "", str(v))
+        cleaned[k] = text_val
+    query = urlencode(cleaned)
+    cleaned["w_rid"] = md5((query + key).encode(), usedforsecurity=False).hexdigest()
+    return cleaned
+
+
+async def _limits(*scopes: str) -> dict[str, BiliCursor]:
+    channels = {f"pause_{_DOMAINS.get(scope, scope)}" for scope in scopes}
+    channels.update(f"backoff_{scope}" for scope in scopes)
+    rows = await BiliCursor.filter(source_id=0, channel__in=list(channels)).only(
+        "id", "channel", "checked", "due", "failures", "revision", "draft"
+    )
+    return {row.channel: row for row in rows}
+
+
+def _cooldown(rows: dict[str, BiliCursor], scope: str) -> Cooldown | None:
+    """采集域的平台时限与本地退避。"""
     now = int(time.time())
-    result = {}
-    for channel, due in rows:
-        group = channel.removeprefix("pause_")
-        if collecting and group == "api":
-            due += API_RECOVERY_SECONDS
-        if due > now:
-            result[group] = due - now
-    return result
+    shared = rows.get(f"pause_{_DOMAINS.get(scope, scope)}")
+    local = rows.get(f"backoff_{scope}")
+    hard = shared.due - now if shared else 0
+    soft = local.due - now if local else 0
+    if shared and hard > 0 and hard >= soft:
+        if not shared.draft.get("detail"):
+            return Cooldown(hard, "旧版共享冷却", "未记录触发接口，按原时间结束")
+        return Cooldown(hard, "平台指定等待", shared.draft["detail"])
+    if not local or soft <= 0:
+        return None
+    return Cooldown(soft, "本地保护", local.draft.get("detail", "当前接口"))
 
 
-async def web_login_wait(*, verify_only: bool = False) -> int:
-    """等在途请求写完冷却记录。核验已保存的账号不访问扫码域。"""
-    async with _locks["api"]:
-        waits = await cooldowns("api", "login")
-        return waits.get("api", 0) if verify_only else max(waits.values(), default=0)
+async def cooldowns(*scopes: str) -> dict[str, Cooldown]:
+    """批量读取采集域的持久化冷却状态。"""
+    rows = await _limits(*scopes)
+    return {scope: pause for scope in scopes if (pause := _cooldown(rows, scope))}
 
 
-async def guarded(group, operation, *, source="", verify=False):
-    """按访问域串行检查冷却，不因重启或手工检查跳过服务端拒绝。"""
+def auth_cooldowns(*scopes: str) -> dict[str, Cooldown]:
+    """读取登录与核验接口的内存态平台等待状态。"""
+    now = time.monotonic()
+    active: dict[str, Cooldown] = {}
+    for scope in scopes:
+        entry = _auth_waits.get(scope)
+        if not entry:
+            continue
+        until, detail = entry
+        wait = ceil(until - now)
+        if wait <= 0:
+            _auth_waits.pop(scope, None)
+            continue
+        active[scope] = Cooldown(wait, "平台指定等待", detail)
+    return active
+
+
+def _detail_text(source: str, fallback: str, error: Unavailable) -> str:
+    detail = [source or fallback]
+    if error.status is not None:
+        detail.append(f"HTTP {error.status}")
+    if type(error.code) is int and abs(error.code) < 10**9:
+        detail.append(f"业务码 {error.code}")
+    return " · ".join(detail)
+
+
+def _record_auth_limit(scope: str, source: str, error: Unavailable):
+    """仅在平台明确返回 Retry-After 时短时暂缓同用途登录请求。"""
+    if not error.wait:
+        return
+    text = _detail_text(source, scope, error)
+    _auth_waits[scope] = (time.monotonic() + error.wait, text)
+    logger.warning(
+        f"B站订阅 {scope} 平台指定等待 {error.wait} 秒，"
+        f"来源：{text}，原因：{error.label}"
+    )
+
+
+async def _record_limit(
+    scope: str, source: str, error: Unavailable, local: BiliCursor | None
+):
+    """只持久化固定接口名和规范状态码。明确的 Retry-After 不另加本地时长。"""
+    now = time.time()
+    group = _DOMAINS.get(scope, scope)
+    failures = 0
+    if error.wait:
+        channel = f"pause_{group}"
+        due = ceil(now) + error.wait
+        label = f"{group} 域平台指定等待"
+    else:
+        channel = f"backoff_{scope}"
+        previous = local.failures if local and now < local.due + 3600 else 0
+        failures = min(previous + 1, len(LOCAL_DELAYS))
+        error.wait = LOCAL_DELAYS[failures - 1]
+        due = int(now) + error.wait
+        label = f"{scope} 本地保护（第 {failures} 档）"
+    text = _detail_text(source, group, error)
+    await BiliCursor.update_or_create(
+        source_id=0,
+        channel=channel,
+        defaults={
+            "checked": int(now),
+            "due": due,
+            "state": error.reason,
+            "failures": failures,
+            "revision": 0,
+            "draft": {"detail": text},
+        },
+    )
+    if local and not failures:
+        await BiliCursor.filter(id=local.id, due=local.due).delete()
+    _slow_until[scope] = time.monotonic() + error.wait + _SLOW_START_SECONDS
+    _slow_ok[scope] = 0
+    logger.warning(
+        f"B站订阅 {label} {error.wait} 秒，来源：{text}，原因：{error.label}"
+    )
+
+
+async def guarded(scope: str, operation, *, source: str = "", background: bool = False):
+    """按访问域串行限速。采集域保留持久化冷却与慢启动，登录域仅遵守平台等待。"""
+    group = _DOMAINS.get(scope, scope)
+    auth_scope = scope in _AUTH_SCOPES
     async with _locks[group]:
-        wait = (await cooldowns(group)).get(group, 0)
-        if wait:
-            raise Unavailable("paused", wait)
+        local = None
+        if auth_scope:
+            if not background and (pause := auth_cooldowns(scope).get(scope)):
+                raise Unavailable("paused", pause.wait)
+        else:
+            rows = await _limits(scope)
+            local = rows.get(f"backoff_{scope}")
+            if pause := _cooldown(rows, scope):
+                raise Unavailable("paused", pause.wait)
         delay = _next.get(group, 0) - time.monotonic()
         if delay > 0:
             await asyncio.sleep(delay)
         if not await enabled_profile():
             raise Unavailable("disabled")
-        if group == "api" and not verify:
-            from .auth import web
-
-            if web.verifying:
-                raise Unavailable("verifying")
-        _next[group] = time.monotonic() + 0.8
+        _next[group] = time.monotonic() + _pace(scope, group)
+        if not auth_scope:
+            _record_hit(scope)
         try:
             async with proxy_runtime.request_scope(owner=MODULE):
-                return await asyncio.wait_for(operation(), 18)
+                result = await asyncio.wait_for(operation(), 18)
         except Unavailable as error:
-            if error.wait:
-                now = time.time()
-                await BiliCursor.update_or_create(
-                    source_id=0,
-                    channel=f"pause_{group}",
-                    defaults={
-                        "checked": int(now),
-                        "due": ceil(now) + error.wait,
-                        "state": error.reason,
-                    },
-                )
-                code = error.code
-                logger.warning(
-                    f"B站订阅 {group} 域冷却 {error.wait} 秒，"
-                    f"来源：{source or group}，原因：{error.label}，"
-                    f"HTTP {error.status or '-'}，业务码 "
-                    f"{code if type(code) is int and abs(code) < 10**9 else '-'}"
-                )
+            if error.code == -352:
+                _invalidate_wbi()
+            if auth_scope:
+                if not background and error.wait:
+                    _record_auth_limit(scope, source, error)
+            elif error.wait or error.reason == "denied":
+                await _record_limit(scope, source, error, local)
             raise
         except ProxyPolicyError:
             raise Unavailable("proxy") from None
         except (asyncio.TimeoutError, aiohttp.ClientError, OSError):
             raise Unavailable("network") from None
+        if auth_scope:
+            if not background:
+                _auth_waits.pop(scope, None)
+        else:
+            if local:
+                await BiliCursor.filter(id=local.id, due=local.due).delete()
+            if slow_start(scope):
+                _slow_ok[scope] += 1
+                if _slow_ok[scope] >= 2:
+                    _slow_until.pop(scope, None)
+                    _slow_ok.pop(scope, None)
+        return result
 
 
 async def expand_short(code: str) -> str:
@@ -205,7 +674,12 @@ async def expand_short(code: str) -> str:
 
 @overload
 async def request(
-    url: str, *, cookies: dict, html: Literal[True], valid=None
+    url: str,
+    *,
+    cookies: dict,
+    html: Literal[True],
+    valid=None,
+    background: bool = False,
 ) -> tuple[str, dict]: ...
 
 
@@ -219,6 +693,7 @@ async def request(
     form=None,
     qr: Literal["generate", "web", "app", "verify"] | None = None,
     valid=None,
+    background: bool = False,
 ) -> tuple[dict, dict]: ...
 
 
@@ -232,6 +707,7 @@ async def request(
     qr=None,
     html=False,
     valid=None,
+    background: bool = False,
 ) -> tuple[dict | str, dict]:
     """凭据仅发给预定站点，不跟随重定向，不与其他会话共享 Cookie。"""
     parsed = urlsplit(url)
@@ -240,65 +716,87 @@ async def request(
     require(origin in groups and not parsed.query and not parsed.fragment)
     if origin == APP:
         require(not (cookies or post or form or html), "credential")
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; ZhenxunSubscription/2.0)",
-        "Referer": "https://space.bilibili.com/" if origin == API else SITE + "/",
-        "Accept-Encoding": "identity",
-    }
+    headers = _headers(origin)
+    sent_cookies = dict(cookies) if cookies else {}
+    if origin in (API, PASSPORT, SITE) and "buvid3" not in sent_cookies:
+        for key, value in (await _ensure_buvid()).items():
+            sent_cookies.setdefault(key, value)
+
+    async def handle(response):
+        wait = retry_after(response.headers.get("Retry-After", ""))
+        check_code(response.status, wait, http=True)
+        updated = {k: v.value for k, v in response.cookies.items() if k in COOKIES}
+        body = bytearray()
+        async for part in response.content.iter_chunked(65536):
+            require(len(body) + len(part) <= MAX_BYTES, "too_large")
+            body.extend(part)
+        if html:
+            return body.decode("utf-8", "replace"), updated
+        try:
+            doc = json.loads(body)
+        except (ValueError, RecursionError, UnicodeError):
+            raise Unavailable("schema", status=200) from None
+        if not isinstance(doc, dict):
+            raise Unavailable("schema", status=200)
+        if qr:
+            doc["code"] = _qr_code(doc.get("code"))
+        elif type(doc.get("code")) is not int:
+            raise Unavailable("schema", status=200)
+        check_code(doc["code"], wait, scan=qr == "app")
+        if qr == "web":
+            data = doc.get("data")
+            if not isinstance(data, dict):
+                raise Unavailable("schema", status=200)
+            data["code"] = _qr_code(data.get("code"))
+            check_code(data["code"], wait, scan=True)
+        return doc, updated
 
     async def read():
         # 同域请求可能已经排队数秒；实际发出前再核实授权没有被清除或替换。
         if valid is not None and not valid():
             raise Unavailable("account_changed")
-        async with (
-            aiohttp.ClientSession(
-                cookie_jar=aiohttp.DummyCookieJar(),
-                headers=headers,
-                trust_env=False,
-                trace_configs=[_login_trace(valid)] if qr else None,
-                timeout=aiohttp.ClientTimeout(total=15, connect=6),
-            ) as session,
-            session.request(
-                "POST" if post else "GET",
-                url,
-                params=params,
-                data=form,
-                allow_redirects=False,
-                cookies=cookies or {},
-            ) as response,
-        ):
-            wait = retry_after(response.headers.get("Retry-After", ""))
-            check_code(response.status, wait, http=True)
-            updated = {k: v.value for k, v in response.cookies.items() if k in COOKIES}
-            body = bytearray()
-            async for part in response.content.iter_chunked(65536):
-                require(len(body) + len(part) <= MAX_BYTES, "too_large")
-                body.extend(part)
-            if html:
-                return body.decode("utf-8", "replace"), updated
-            try:
-                doc = json.loads(body)
-            except (ValueError, RecursionError, UnicodeError):
-                raise Unavailable("schema", status=200) from None
-            if not isinstance(doc, dict):
-                raise Unavailable("schema", status=200)
-            if qr:
-                doc["code"] = _qr_code(doc.get("code"))
-            elif type(doc.get("code")) is not int:
-                raise Unavailable("schema", status=200)
-            check_code(doc["code"], wait, scan=qr == "app")
-            if qr == "web":
-                data = doc.get("data")
-                if not isinstance(data, dict):
-                    raise Unavailable("schema", status=200)
-                data["code"] = _qr_code(data.get("code"))
-                check_code(data["code"], wait, scan=True)
-            return doc, updated
+        method = "POST" if post else "GET"
+        if qr:
+            async with (
+                aiohttp.ClientSession(
+                    cookie_jar=aiohttp.DummyCookieJar(),
+                    trust_env=False,
+                    trace_configs=[_login_trace(valid)],
+                    timeout=aiohttp.ClientTimeout(total=15, connect=6),
+                ) as session,
+                session.request(
+                    method,
+                    url,
+                    params=params,
+                    data=form,
+                    headers=headers,
+                    allow_redirects=False,
+                    cookies=sent_cookies,
+                ) as response,
+            ):
+                return await handle(response)
+        session = await _get_session()
+        async with session.request(
+            method,
+            url,
+            params=params,
+            data=form,
+            headers=headers,
+            allow_redirects=False,
+            cookies=sent_cookies,
+        ) as response:
+            return await handle(response)
 
     # 仅记录固定的接口类别，路径中可能包含续期材料。
     group = groups[origin]
     source = _SOURCES.get(parsed.path, "授权维护" if group == "login" else "")
-    return await guarded(group, read, source=source, verify=qr == "verify")
+    if group == "api" and parsed.path == "/x/web-interface/nav":
+        group = "verify"
+    elif group == "login" and parsed.path.startswith(
+        ("/x/passport-tv-login/", "/api/v2/oauth2/")
+    ):
+        group = "tv"
+    return await guarded(group, read, source=source, background=background)
 
 
 async def lookup(
@@ -309,13 +807,18 @@ async def lookup(
     live=False,
     valid=None,
     verify_login=False,
+    background: bool = False,
+    wbi: bool = False,
 ) -> dict:
+    if wbi and isinstance(params, dict):
+        params = await wbi_params(params, cookies=cookies)
     doc, _ = await request(
         (LIVE if live else API) + path,
         params=params,
         cookies=cookies,
         valid=valid,
         qr="verify" if verify_login else None,
+        background=background,
     )
     result = doc.get("data", doc.get("result"))
     if live and result == []:

@@ -18,6 +18,7 @@ from zhenxun.services.network_proxy import proxy_runtime
 
 from .channels import CST, picture
 from .config import CACHE_DIR, MODULE, limit, setting
+from .network import USER_AGENT
 
 TEMPLATE = Path(__file__).parent / "templates" / "dynamic_card.html"
 _resize_slots = asyncio.Semaphore(3)
@@ -105,7 +106,10 @@ async def portraits(sources: dict[int, str], *, timeout: float = 4) -> dict[int,
             aiohttp.ClientSession(
                 cookie_jar=aiohttp.DummyCookieJar(),
                 timeout=aiohttp.ClientTimeout(total=timeout),
-                headers={"Referer": "https://www.bilibili.com/"},
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Referer": "https://www.bilibili.com/",
+                },
                 connector=aiohttp.TCPConnector(limit=4),
             ) as session,
         ):
@@ -123,32 +127,49 @@ async def render_list(entries: list[dict], page: int, total: int) -> bytes:
         groups.setdefault("UP 主" if uid > 0 else "番剧", []).append(
             dict(entry, face=images.get(uid))
         )
-    context = {"groups": groups, "page": page, "total": total}
+    context = {
+        "groups": groups,
+        "page": page,
+        "total": total,
+        "night": is_night_mode(),
+    }
     return await ui.render(
         ui.template(TEMPLATE.with_name("subscriptions.html"), data=context),
         viewport={"width": 720, "height": 10},
     )
 
 
-async def _media(urls: list[str], icons: list[str]) -> dict[str, str]:
-    """同批素材去重后并发读取，只把本地图片交给渲染器。"""
+async def _media(
+    urls: list[str], icons: list[str], *, avatar_uid: int = 0, avatar_url: str = ""
+) -> tuple[dict[str, str], str]:
+    """同批素材去重后并发读取，只把本地图片交给渲染器；顺手复用并维护 UP 头像缓存。"""
     emojis = list(dict.fromkeys(filter(None, icons)))[:8]
     wanted = dict.fromkeys(filter(None, [*urls, *emojis]))
-    if not wanted:
-        return {}
+    face_data = ""
+    if not wanted and not avatar_uid:
+        return {}, ""
+    if not wanted and not avatar_url and avatar_uid:
+        return {}, await _cached(None, "", avatar_uid)
     async with (
         proxy_runtime.request_scope(owner=MODULE),
         aiohttp.ClientSession(
             cookie_jar=aiohttp.DummyCookieJar(),
-            timeout=aiohttp.ClientTimeout(total=5),
-            headers={"Referer": "https://www.bilibili.com/"},
+            timeout=aiohttp.ClientTimeout(total=12, connect=5),
+            headers={
+                "User-Agent": USER_AGENT,
+                "Referer": "https://www.bilibili.com/",
+            },
             connector=aiohttp.TCPConnector(limit=4),
         ) as session,
     ):
-        images = await asyncio.gather(
-            *(_cached(session, url, emoji=url in emojis) for url in wanted)
-        )
-    return dict(zip(wanted, images))
+        tasks = [_cached(session, url, emoji=url in emojis) for url in wanted]
+        if avatar_uid:
+            tasks.append(_cached(session, avatar_url, avatar_uid))
+        results = await asyncio.gather(*tasks)
+    if avatar_uid:
+        face_data = results[-1]
+        results = results[:-1]
+    return dict(zip(wanted, results)), face_data
 
 
 def _short(value: str, limit: int) -> str:
@@ -184,7 +205,7 @@ def _pictures(event, data: dict) -> list[str]:
     return [url for url in data.get("images", [])[:9] if url]
 
 
-async def render(event, name: str) -> bytes:
+async def render(event, name: str, *, uid: int = 0) -> bytes:
     """按内容类型渲染，不把接收会话和全体提醒写入共享卡片。"""
     data = event.payload
     quote = data.get("quote") or {}
@@ -194,9 +215,14 @@ async def render(event, name: str) -> bytes:
     originals = _pictures(event, quote)[: 9 - len(images)]
     face = data.get("avatar", "")
     poster = data.get("cover", "") if event.kind == "season" else ""
-    media = await _media(
-        [face, poster, *images, *originals],
+    avatar_uid = uid if event.kind != "season" and uid > 0 else 0
+    media, cached_face = await _media(
+        [poster, *images, *originals]
+        if avatar_uid
+        else [face, poster, *images, *originals],
         [r["icon"] for r in runs + quoted if "icon" in r],
+        avatar_uid=avatar_uid,
+        avatar_url=face,
     )
     for run in runs + quoted:
         run["icon"] = media.get(run.get("icon", ""))
@@ -212,7 +238,7 @@ async def render(event, name: str) -> bytes:
         "label": data["label"],
         "title": data.get("title", ""),
         "runs": runs,
-        "face": media.get(face),
+        "face": cached_face or media.get(face),
         "pictures": pictures,
         "stats": data.get("stats") or {},
         "quote": quote
@@ -247,17 +273,32 @@ async def render_digests(entries: list[tuple]) -> dict[int, bytes]:
     """为合并转发生成每条最多一张缩略图的短卡，单条失败不影响其他节点。"""
     cards = {}
     urls = {}
+    fallback_uids: dict[int, int] = {}
     night = is_night_mode()
-    for event, _ in entries:
+    for entry in entries:
+        event = entry[0]
+        uid = entry[2] if len(entry) > 2 else 0
         data = event.payload
         images = _pictures(event, data) or _pictures(event, data.get("quote") or {})
-        urls[event.id] = (
-            images[0] if images else data.get("cover") or data.get("avatar", "")
-        )
-    media = await _media(list(urls.values()), [])
-    for event, name in entries:
+        url = images[0] if images else data.get("cover") or data.get("avatar", "")
+        urls[event.id] = url
+        if not url and uid > 0 and event.kind != "season":
+            fallback_uids[event.id] = uid
+    media, _ = await _media(list(urls.values()), [])
+    cached_faces = (
+        await portraits({uid: "" for uid in set(fallback_uids.values())})
+        if fallback_uids
+        else {}
+    )
+    for entry in entries:
+        event, name = entry[0], entry[1]
         data = event.payload
         url = urls[event.id]
+        thumb = media.get(url)
+        portrait = url == data.get("avatar")
+        if not thumb and event.id in fallback_uids:
+            thumb = cached_faces.get(fallback_uids[event.id], "")
+            portrait = bool(thumb)
         context = {
             "digest": True,
             "night": night,
@@ -268,8 +309,8 @@ async def render_digests(entries: list[tuple]) -> dict[int, bytes]:
                 "%m-%d %H:%M"
             ),
             "summary": _digest_line(data),
-            "thumb": media.get(url),
-            "portrait": url == data.get("avatar"),
+            "thumb": thumb,
+            "portrait": portrait,
         }
         try:
             cards[event.id] = await ui.render(

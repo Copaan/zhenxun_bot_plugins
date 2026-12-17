@@ -14,6 +14,8 @@ from .channels import (
     restricted_video,
     season_page,
     text,
+    timestamp,
+    video_info,
     video_item,
 )
 from .network import API, APP, request
@@ -70,7 +72,7 @@ async def profile(uid: int, *, live=False) -> Source:
 
 
 async def videos(uid: int, cursor: str) -> Page:
-    """使用原始列表最后一项的 AID 翻页，不用作者昵称和 ctime 推断投稿归属。"""
+    """使用 App 公开投稿列表直接产出完整视频事件，避免逐条二次查详情。"""
     aid = number(cursor) if cursor else 0
     data = await _public(
         "/x/v2/space/archive/cursor",
@@ -87,12 +89,14 @@ async def videos(uid: int, cursor: str) -> Page:
     if not isinstance(rows, list) or not 0 < len(rows) <= 20:
         raise Unavailable("empty")
     require(data["count"] >= len(rows), "paging")
+    now = int(time.time())
     items = []
     for row in rows:
-        require(isinstance(row, dict))
+        if not isinstance(row, dict):
+            continue
         if (
             row.get("goto") != "av"
-            or row.get("state")
+            or bool(row.get("state"))
             or row.get("is_fold")
             or row.get("is_pgc")
             or restricted_video(row)
@@ -100,19 +104,35 @@ async def videos(uid: int, cursor: str) -> Page:
             or row.get("visible") is False
         ):
             continue
-        ident = number(row.get("param"))
-        items.append(
-            Item(
-                uid,
-                f"av:{ident}",
-                f"av:{uid}:{ident}",
-                "hint",
-                0,
-                {},
-                bool(row.get("is_top")),
+        try:
+            ident = number(row.get("param"))
+            published = timestamp(row.get("ctime"), now)
+            title = text(row.get("title"))
+            require(title, "unverified")
+            cover = picture(row.get("cover"))
+            payload = {
+                "label": "投稿",
+                "title": title,
+                "body": text(row.get("subtitle"), 1200),
+                "author": text(row.get("author"), 80),
+                "avatar": "",
+                "url": f"https://www.bilibili.com/video/av{ident}",
+                "images": [cover] if cover else [],
+                "video": video_info(row),
+            }
+            items.append(
+                Item(
+                    uid,
+                    f"av:{ident}",
+                    f"av:{uid}:{ident}",
+                    "video",
+                    published,
+                    payload,
+                    bool(row.get("is_top")),
+                )
             )
-        )
-    require(items, "unverified")
+        except Unavailable:
+            continue
     offset = ""
     if more:
         require(rows[-1].get("goto") == "av", "paging")

@@ -122,7 +122,9 @@ async def _content(event, sub, cache) -> UniMessage:
     name = payload.get("author") or source_label(sub)
     if event.id not in cache:
         try:
-            cache[event.id] = await asyncio.wait_for(render(event, name), 18)
+            cache[event.id] = await asyncio.wait_for(
+                render(event, name, uid=sub.uid), 18
+            )
         except Exception:
             cache[event.id] = None
     return _message(event, name, cache[event.id])
@@ -344,7 +346,7 @@ async def _forward(seed, digests: dict) -> tuple[set[int], int]:
         return set(), 0
     bot = PlatformUtils.resolve_bot(bot_id, "qq_client")
     missing = [
-        (event, source_label(sub))
+        (event, source_label(sub), sub.uid)
         for _, event, sub in entries
         if event.id not in digests
     ]

@@ -30,7 +30,7 @@ FEATURES = "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote"
 ROOM = "/room/v1/Room/"
 
 
-async def _web_lookup(path: str, params: dict, *, required=False):
+async def _web_lookup(path: str, params: dict, *, required=False, wbi=False):
     user = web.current
     require(user or not required, "login")
 
@@ -38,7 +38,9 @@ async def _web_lookup(path: str, params: dict, *, required=False):
         return not user or user is web.current
 
     try:
-        result = await lookup(path, params, cookies=user.get("cookies"), valid=valid)
+        result = await lookup(
+            path, params, cookies=user.get("cookies"), valid=valid, wbi=wbi
+        )
     except Unavailable as exc:
         if exc.reason == "login":
             web.invalidate(user)
@@ -53,6 +55,7 @@ async def web_dynamics(uids: set[int], cursor="", *, feed=False):
         "timezone_offset": "-480",
         "features": FEATURES,
         "platform": "web",
+        "web_location": "333.999",
     }
     if feed:
         params["type"] = "all"
@@ -62,20 +65,23 @@ async def web_dynamics(uids: set[int], cursor="", *, feed=False):
         DYNAMIC + ("feed/all" if feed else "feed/space"),
         params,
         required=True,
+        wbi=True,
     )
     return web_page(data, uids, feed=feed)
 
 
-async def detail(uid: int, marker: str):
-    """优先核实 Web 秒级时间。传输异常可用公开 App 详情，拒绝及权限不明不换源。"""
+async def detail(uid: int, marker: str, *, prefer_app: bool = False):
+    """优先核实 Web 秒级时间；Web 冷却或异常时可自动降级至 App 公开详情。"""
     from .dynspace import detail as app_detail
 
     did = marker.removeprefix("dyn:")
     fallback = setting("ENABLE_APP_DETAIL_FALLBACK") and setting("APP_INTERVAL") > 0
+    if prefer_app:
+        return await app_detail(uid, marker)
     try:
         data = await _web_lookup(DYNAMIC + "detail", {"id": did, "features": FEATURES})
     except Unavailable as exc:
-        if not fallback or exc.wait or exc.reason not in ("network", "empty"):
+        if not fallback or exc.reason not in ("network", "empty", "denied", "paused"):
             raise
         return await app_detail(uid, marker)
     item = data.get("item")
@@ -116,16 +122,19 @@ async def detail(uid: int, marker: str):
 
 
 async def videos(uid: int, cursor: str):
+    """使用登录态与 WBI 签名查询空间投稿，作为 App 投稿不可用时的备源。"""
     page = number(cursor or "1")
-    data = await lookup(
-        "/x/series/recArchivesByKeywords",
+    data = await _web_lookup(
+        "/x/space/wbi/arc/search",
         {
             "mid": str(uid),
-            "keywords": "",
             "pn": str(page),
             "ps": "20",
-            "orderby": "senddate",
+            "order": "pubdate",
+            "web_location": "1550101",
         },
+        required=True,
+        wbi=True,
     )
     return video_page(data, uid, page)
 
@@ -145,8 +154,17 @@ async def room_info(room_id: int, uid: int | None = None):
 
 
 async def season(sid: int):
-    data = await lookup("/pgc/view/web/season", {"season_id": str(sid)})
-    return season_page(data, sid)
+    try:
+        data = await lookup("/pgc/view/web/season", {"season_id": str(sid)})
+        return season_page(data, sid)
+    except Unavailable as exc:
+        if (
+            exc.reason in ("network", "empty", "schema")
+            and setting("APP_INTERVAL") > 0
+            and app_configured()
+        ):
+            return await app_api.season(sid)
+        raise
 
 
 async def calendar() -> dict[int, int]:
@@ -204,7 +222,9 @@ async def _user(uid: int, live: bool, verify: bool) -> Source:
                 picture(record.get("face")),
             )
         if not src.title:
-            data = await _web_lookup("/x/web-interface/card", {"mid": str(uid)})
+            data = await _web_lookup(
+                "/x/web-interface/card", {"mid": str(uid)}, wbi=True
+            )
             card = data.get("card")
             if not isinstance(card, dict):
                 raise Unavailable("empty")
@@ -264,6 +284,7 @@ async def _search(title: str) -> list[Source]:
     results = await _web_lookup(
         "/x/web-interface/search/type",
         {"search_type": "media_bangumi", "keyword": title},
+        wbi=True,
     )
     entries = {}
     for row in (results.get("result") or [])[:10]:
