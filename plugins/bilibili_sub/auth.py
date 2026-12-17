@@ -6,6 +6,7 @@ from functools import lru_cache
 from hashlib import md5, sha256
 from io import BytesIO
 import json
+from math import ceil
 import os
 from pathlib import Path
 import re
@@ -147,36 +148,64 @@ def _save(path: Path, data: dict):
 
 async def _verify_web(uid: int, cookies: dict, valid):
     """核对 Web 登录账号，不把网络错误或响应格式变化当作掉线。"""
-    info = await lookup("/x/web-interface/nav", {}, cookies=cookies, valid=valid)
-    require(type(info.get("isLogin")) is bool)
-    require(info["isLogin"] and number(info.get("mid")) == uid, "login")
+    info = await lookup(
+        "/x/web-interface/nav", {}, cookies=cookies, valid=valid, verify_login=True
+    )
+    if type(info.get("isLogin")) is not bool:
+        raise Unavailable("schema", status=200, code=0)
+    if not info["isLogin"] or number(info.get("mid")) != uid:
+        raise Unavailable("login", status=200, code=0)
 
 
-async def _web_credentials(cookies, token, valid) -> dict:
+def _web_grant(cookies, token, url=None) -> dict:
+    """只接受响应中的 Cookie，跨域票据只用于区分授权不完整的原因。"""
     clean = {k: _secret(v) for k, v in cookies.items() if k in COOKIES and v}
-    require(clean.get("SESSDATA") and clean.get("bili_jct"), "credential")
-    uid = number(clean.get("DedeUserID"))
-    await _verify_web(uid, clean, valid)
+    if not {"SESSDATA", "bili_jct", "DedeUserID"} <= clean.keys():
+        if isinstance(url, str) and len(url) <= 4096:
+            try:
+                link = urlsplit(url)
+                if (
+                    link.scheme == "https"
+                    and link.netloc == "passport.biligame.com"
+                    and link.path == "/x/passport-login/web/crossDomain"
+                    and parse_qs(link.query, max_num_fields=32).get("ticket")
+                ):
+                    raise Unavailable("ticket", status=200, code=0)
+            except ValueError:
+                pass
+        raise Unavailable("credential", status=200, code=0)
     return {
-        "uid": uid,
+        "uid": number(clean["DedeUserID"]),
         "cookies": clean,
         "refresh": _secret(token) if token else "",
-        "verified_at": int(time.time()),
     }
 
 
+async def _verified_web(grant: dict, valid) -> dict:
+    """仅在服务端确认账号与凭据一致后生成可保存的登录信息。"""
+    await _verify_web(grant["uid"], grant["cookies"], valid)
+    return {**grant, "verified_at": int(time.time())}
+
+
 def _app_credentials(data: dict) -> dict:
-    info = data["token_info"]
-    uid = number(info["mid"])
-    for cookie in (data.get("cookie_info") or {}).get("cookies") or []:
+    require(isinstance(data, dict), "credential")
+    info = data.get("token_info")
+    jar = data.get("cookie_info") or {}
+    if not isinstance(info, dict) or not isinstance(jar, dict):
+        raise Unavailable("credential", status=200, code=0)
+    uid = number(info.get("mid"))
+    cookies = jar.get("cookies") or []
+    require(isinstance(cookies, list), "credential")
+    for cookie in cookies:
+        require(isinstance(cookie, dict), "credential")
         if cookie.get("name") == "DedeUserID":
-            require(number(cookie["value"]) == uid, "credential")
+            require(number(cookie.get("value")) == uid, "credential")
     return {
         "uid": uid,
         "client": _app_client(),
-        "access": _secret(info["access_token"]),
-        "refresh": _secret(info["refresh_token"]),
-        "expires": int(time.time()) + number(info["expires_in"]),
+        "access": _secret(info.get("access_token")),
+        "refresh": _secret(info.get("refresh_token")),
+        "expires": int(time.time()) + number(info.get("expires_in")),
     }
 
 
@@ -217,9 +246,27 @@ async def _refresh_web(current: dict, valid):
         },
     )
     require(new.get("SESSDATA") and new.get("bili_jct"), "refresh")
-    return await _web_credentials(
-        cookies | new, _secret(doc["data"]["refresh_token"]), valid
-    )
+    grant = _web_grant(cookies | new, _secret(doc["data"]["refresh_token"]))
+    return await _verified_web(grant, valid)
+
+
+def _login_issue(stage: str, error: Unavailable) -> str:
+    """只展示本地原因和状态码，不转发平台消息、授权地址或凭据。"""
+    reason = {
+        "ticket": "返回跨域票据，但缺少完整登录凭据",
+        "credential": "登录凭据不完整或不匹配",
+        "login": "登录未通过，请核对手机或账号状态",
+        "denied": "平台拒绝了请求",
+    }.get(error.reason, error.label)
+    detail = []
+    if error.status is not None:
+        detail.append(f"HTTP {error.status}")
+    if error.code is not None and abs(error.code) < 10**9:
+        detail.append(f"业务码 {error.code}")
+    if error.wait:
+        detail.append(f"冷却 {error.wait} 秒")
+    suffix = f"（{'，'.join(detail)}）" if detail else ""
+    return f"{stage}：{reason}{suffix}。"
 
 
 @dataclass(repr=False)
@@ -231,6 +278,32 @@ class Challenge:
     nonce: str = field(default_factory=lambda: secrets.token_hex(16))
     next_poll: float = 0
     state: str = "waiting"
+    failures: int = 0
+    message: str = ""
+    pending: dict | None = None
+
+    @property
+    def paused(self) -> bool:
+        return self.failures >= 3
+
+    def report(self) -> dict:
+        """仅返回当前会话的可展示状态，不暴露待核验的授权材料。"""
+        result: dict = {"state": self.state}
+        if self.failures:
+            result.update(
+                message=self.message,
+                paused=self.paused,
+                retry_after=max(0, ceil(self.next_poll - time.monotonic())),
+                confirmed=self.pending is not None,
+            )
+        return result
+
+    def defer(self, message: str) -> dict:
+        """连续两次退避后暂停自动检查，手动操作仍受原期限和频率限制。"""
+        self.message = message
+        self.failures += 1
+        self.next_poll = time.monotonic() + (2 if self.paused else 3 * self.failures)
+        return self.report()
 
 
 class Account:
@@ -354,17 +427,23 @@ class Account:
             self._login = None
             if not await enabled_profile():
                 raise InvalidAction("插件已停用。")
-            return await self._generate(owner, version)
+            try:
+                return await self._generate(owner, version)
+            except Unavailable as error:
+                raise InvalidAction(_login_issue("申请二维码", error)) from None
 
     async def _generate(self, owner: str, version: int):
         client = ""
         if self.kind == "web":
-            doc, _ = await request(WEB + "qrcode/generate")
+            doc, _ = await request(WEB + "qrcode/generate", qr="generate")
             ttl = 150
         else:
             client = _app_client()
             doc, _ = await request(
-                TV + "auth_code", post=True, form=signed_params(local_id="0")
+                TV + "auth_code",
+                post=True,
+                form=signed_params(local_id="0"),
+                qr="generate",
             )
             ttl = 60
         link, code = _qr_link(doc.get("data"), web=self.kind == "web")
@@ -373,6 +452,7 @@ class Account:
         image = BytesIO()
         qrcode.make(link, box_size=6, border=4).save(image)
         self._login = Challenge(owner, code, time.monotonic() + ttl, client=client)
+        asyncio.get_running_loop().call_later(ttl, self.expire)
         return self._login.nonce, image.getvalue(), ttl
 
     def cancel(self, owner: str, nonce: str):
@@ -386,72 +466,105 @@ class Account:
             self.cancel(scan.owner, scan.nonce)
         return self._login is scan
 
-    async def poll(self, owner: str, nonce: str) -> str:
+    async def _scan_status(self, scan: Challenge, valid):
+        """Web 的扫码状态在 data 内，电视端在响应外层。"""
+        if self.kind == "web":
+            doc, cookies = await request(
+                WEB + "qrcode/poll",
+                params={"qrcode_key": scan.code},
+                qr="web",
+                valid=valid,
+            )
+            return doc["data"]["code"], doc["data"], cookies
+        doc, _ = await request(
+            TV + "poll",
+            post=True,
+            form=signed_params(local_id="0", auth_code=scan.code),
+            qr="app",
+            valid=valid,
+        )
+        return doc["code"], doc.get("data"), {}
+
+    async def poll(self, owner: str, nonce: str, *, manual=False) -> dict:
+        """串行检查当前会话。扫码已确认后只能重试账号核验，不重复兑换。"""
         async with self._lock:
             self.expire()
             scan = self._login
-            if (
-                not scan
-                or scan.owner != owner
-                or scan.nonce != nonce
-                or not instance_active()
-            ):
-                return "expired"
-            if time.monotonic() < scan.next_poll:
-                return scan.state
-            scan.next_poll = time.monotonic() + 2
+            if not scan or scan.owner != owner or scan.nonce != nonce:
+                return {"state": "expired"}
 
             def valid():
                 return (
                     self._login is scan
                     and time.monotonic() < scan.deadline
+                    and instance_active()
                     and (self.kind == "web" or scan.client == _app_client())
                 )
 
+            if not valid():
+                self.cancel(owner, nonce)
+                return {"state": "expired"}
+            if time.monotonic() < scan.next_poll or (scan.paused and not manual):
+                return scan.report()
+            scan.next_poll = time.monotonic() + 2
+            stage = "检查扫码状态"
             try:
-                if self.kind == "web":
-                    doc, cookies = await request(
-                        WEB + "qrcode/poll",
-                        params={"qrcode_key": scan.code},
-                        valid=valid,
-                    )
-                    code = doc["data"]["code"]
-                else:
+                if scan.pending is None:
+                    code, data, cookies = await self._scan_status(scan, valid)
                     require(valid(), "account_changed")
-                    doc, cookies = await request(
-                        TV + "poll",
-                        post=True,
-                        form=signed_params(local_id="0", auth_code=scan.code),
-                        accepted=(86038, 86039, 86090),
-                        valid=valid,
+                    if code in (86101, 86039, 86090):
+                        scan.failures = 0
+                        scan.state = "scanned" if code == 86090 else "waiting"
+                        return scan.report()
+                    if code == 86038:
+                        self._login = None
+                        return {
+                            "state": "expired",
+                            "message": "二维码已过期，请重新申请。",
+                        }
+                    if code != 0:
+                        return scan.defer(
+                            f"扫码状态暂未识别（HTTP 200，业务码 {code}），"
+                            "请核对手机提示。"
+                        )
+                    stage = "接收授权"
+                    if not isinstance(data, dict):
+                        raise Unavailable("credential", status=200, code=0)
+                    scan.code = ""
+                    scan.failures = 0
+                    scan.state = "scanned"
+                    scan.pending = (
+                        _web_grant(cookies, data.get("refresh_token"), data.get("url"))
+                        if self.kind == "web"
+                        else _app_credentials(data)
                     )
-                    code = doc["code"]
-                require(type(code) is int, "qr")
-                if not await self._accepts(scan):
-                    return "expired"
-                if code in (86101, 86039, 86090):
-                    scan.state = "scanned" if code == 86090 else "waiting"
-                    return scan.state
-                if code == 86038:
-                    self._login = None
-                    return "expired"
-                require(code == 0, "qr")
-                data = doc["data"]
+                credentials = scan.pending
                 if self.kind == "web":
-                    credentials = await _web_credentials(
-                        cookies, data.get("refresh_token"), valid
-                    )
-                else:
-                    credentials = _app_credentials(data)
+                    stage = "核验 Web 账号"
+                    credentials = await _verified_web(credentials, valid)
                 if not await self._accepts(scan):
-                    return "expired"
+                    return {"state": "expired"}
                 credentials["authorized_at"] = int(time.time())
                 self._store(credentials)
                 self._login = None
-                return "done"
+                return {"state": "done"}
+            except Unavailable as error:
+                if not valid():
+                    self.cancel(owner, nonce)
+                    return {"state": "expired"}
+                issue = _login_issue(stage, error)
+                if not error.wait and (
+                    error.reason == "network"
+                    or (
+                        error.reason == "upstream"
+                        and error.status in (408, 500, 502, 503, 504)
+                    )
+                ):
+                    return scan.defer(issue)
+                self.cancel(owner, nonce)
+                raise InvalidAction(issue) from None
             except Exception:
-                if self._login is scan:
-                    self._login = None
+                self.cancel(owner, nonce)
                 raise
 
     def clear(self):

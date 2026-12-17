@@ -36,7 +36,7 @@ __plugin_meta__ = PluginMetadata(
 """.strip(),
     extra=PluginExtraData(
         author="HibiKier",
-        version="2.4.0",
+        version="2.4.1",
         superuser_help=(
             "WebUI → 插件 → 外置插件 → B站订阅："
             "登录、批量管理、过滤、采集、定时休眠和投递核验。"

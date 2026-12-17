@@ -60,9 +60,18 @@ DYNAMIC_TYPES = {
 class Unavailable(Exception):
     """可安全记录的上游失败类别，不保存远端正文、请求地址或凭据。"""
 
-    def __init__(self, reason: str, wait: int = 0):
+    def __init__(
+        self,
+        reason: str,
+        wait: int = 0,
+        *,
+        status: int | None = None,
+        code: int | None = None,
+    ):
         self.reason = reason
         self.wait = wait
+        self.status = status
+        self.code = code
         super().__init__(reason)
 
     @property

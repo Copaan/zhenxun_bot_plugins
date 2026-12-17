@@ -39,13 +39,45 @@ def retry_after(value: str) -> int:
         return 0
 
 
-def check_code(code, retry=0, *, http=False):
+def check_code(code, retry=0, *, http=False, scan=False):
+    if code == (200 if http else 0):
+        return
     if code in (412, 429, 403, -352, -412, -509, -403):
-        raise Unavailable("denied", max(1800, retry))
-    if code in (401, -101, -111, -4001):
-        raise Unavailable("login")
-    if code not in ((200,) if http else (0,)):
-        raise Unavailable("upstream", retry)
+        reason, retry = "denied", max(1800, retry)
+    elif code in (401, -101, -111, -4001):
+        reason, retry = "login", 0
+    elif scan and code > 0 and not retry:
+        # 扫码中间态交给会话处理，拒绝、负错误码和冷却仍在域锁内生效。
+        return
+    else:
+        reason = "upstream"
+    raise Unavailable(
+        reason, retry, status=code if http else 200, code=None if http else code
+    )
+
+
+def _qr_code(value) -> int:
+    """只允许扫码接口返回规范十进制状态码，不做布尔值或浮点数转换。"""
+    if type(value) is int and abs(value) < 10**9:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"0|-?[1-9][0-9]{0,8}", value):
+        return int(value)
+    raise Unavailable("schema", status=200)
+
+
+def _login_trace(valid) -> aiohttp.TraceConfig:
+    """登录请求由会话统一退避，阻止 HTTP 客户端在断连时立即重发 GET。"""
+    trace = aiohttp.TraceConfig()
+
+    async def sending(_session, ctx, params):
+        if params.method == "CONNECT":
+            return
+        require(not getattr(ctx, "sent", False), "network")
+        require(valid is None or valid(), "account_changed")
+        ctx.sent = True
+
+    trace.on_request_headers_sent.append(sending)
+    return trace
 
 
 async def guarded(group, operation):
@@ -121,7 +153,7 @@ async def request(
     cookies=None,
     post=False,
     form=None,
-    accepted=(),
+    qr: Literal["generate", "web", "app", "verify"] | None = None,
     valid=None,
 ) -> tuple[dict, dict]: ...
 
@@ -133,7 +165,7 @@ async def request(
     cookies=None,
     post=False,
     form=None,
-    accepted=(),
+    qr=None,
     html=False,
     valid=None,
 ) -> tuple[dict | str, dict]:
@@ -159,6 +191,7 @@ async def request(
                 cookie_jar=aiohttp.DummyCookieJar(),
                 headers=headers,
                 trust_env=False,
+                trace_configs=[_login_trace(valid)] if qr else None,
                 timeout=aiohttp.ClientTimeout(total=15, connect=6),
             ) as session,
             session.request(
@@ -182,10 +215,20 @@ async def request(
             try:
                 doc = json.loads(body)
             except (ValueError, RecursionError, UnicodeError):
-                raise Unavailable("schema") from None
-            require(isinstance(doc, dict) and type(doc.get("code")) is int)
-            if doc["code"] not in accepted:
-                check_code(doc["code"], wait)
+                raise Unavailable("schema", status=200) from None
+            if not isinstance(doc, dict):
+                raise Unavailable("schema", status=200)
+            if qr:
+                doc["code"] = _qr_code(doc.get("code"))
+            elif type(doc.get("code")) is not int:
+                raise Unavailable("schema", status=200)
+            check_code(doc["code"], wait, scan=qr == "app")
+            if qr == "web":
+                data = doc.get("data")
+                if not isinstance(data, dict):
+                    raise Unavailable("schema", status=200)
+                data["code"] = _qr_code(data.get("code"))
+                check_code(data["code"], wait, scan=True)
             return doc, updated
 
     return await guarded(groups[origin], read)
@@ -198,13 +241,18 @@ async def lookup(
     cookies=None,
     live=False,
     valid=None,
+    verify_login=False,
 ) -> dict:
     doc, _ = await request(
-        (LIVE if live else API) + path, params=params, cookies=cookies, valid=valid
+        (LIVE if live else API) + path,
+        params=params,
+        cookies=cookies,
+        valid=valid,
+        qr="verify" if verify_login else None,
     )
     result = doc.get("data", doc.get("result"))
     if live and result == []:
         return {}
     if not isinstance(result, dict):
-        raise Unavailable("schema")
+        raise Unavailable("schema", status=200, code=0)
     return result

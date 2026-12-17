@@ -674,7 +674,9 @@ async def _execute(params, session):
             account.cancel(session, nonce)
             return {"state": "expired"}
         if op == "poll":
-            return {"state": await account.poll(session, nonce)}
+            return await account.poll(
+                session, nonce, manual=fields.get("manual") is True
+            )
         if account.revision != revision:
             raise InvalidAction("登录信息已变化，请刷新后再操作。")
         if op == "verify":
@@ -691,10 +693,17 @@ async def _execute(params, session):
                 "ttl": ttl,
                 "poll": "poll",
                 "cancel": "cancel",
+                "recheck": True,
                 "title": "Web 登录" if ref == "web" else "App 登录",
-                "note": "用哔哩哔哩扫码，核对账号和设备后确认。登录仅在本机加密保存。"
+                "note": (
+                    "请用哔哩哔哩扫码，勿转发二维码。若提示异地登录，"
+                    "请核对账号、设备和服务器所在地，确认是本人操作再继续。"
+                )
                 if ref == "web"
-                else "用哔哩哔哩 App 扫码，核对电视端登录提示后确认。请勿分享二维码。",
+                else (
+                    "请用哔哩哔哩扫码，勿转发二维码。"
+                    "请核对电视端登录的账号和设备，确认是本人操作再继续。"
+                ),
             }
         }
     if op in ("retry", "received", "not_received") and re.fullmatch(
