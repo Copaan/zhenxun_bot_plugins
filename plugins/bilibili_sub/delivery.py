@@ -16,6 +16,7 @@ from zhenxun.services.log import logger
 from zhenxun.utils.message import MessageUtils
 from zhenxun.utils.platform import PlatformUtils
 
+from .channels import CST
 from .config import limit, setting, sleeping
 from .data_source import ready_to_deliver
 from .ledger import wanted
@@ -28,7 +29,7 @@ from .subscriptions import (
     source_label,
     write_lock,
 )
-from .utils import render
+from .utils import render, render_digests
 
 _drain = asyncio.Lock()
 _PENDING = ("queued", "retry", "blocked")
@@ -124,16 +125,16 @@ async def _content(event, sub, cache) -> UniMessage:
             cache[event.id] = await asyncio.wait_for(render(event, name), 18)
         except Exception:
             cache[event.id] = None
-    if cached := cache[event.id]:
-        return UniMessage.image(raw=cached) + "\n" + payload["url"]
-    return _text(event, name)
+    return _message(event, name, cache[event.id])
 
 
-def _text(event, name: str, *, digest=False) -> UniMessage:
-    """生成带原文链接的纯文本节点，不把正文解析为平台控制码。"""
+def _message(event, name: str, image: bytes | None, *, digest=False) -> UniMessage:
+    """图片与原文链接分段发送，出图失败时用纯文本，不解析正文中的平台控制码。"""
     payload = event.payload
+    if image:
+        return UniMessage.image(raw=image) + "\n" + payload["url"]
     stamp = (
-        datetime.fromtimestamp(event.published).strftime(" · %m-%d %H:%M")
+        datetime.fromtimestamp(event.published, CST).strftime(" · %m-%d %H:%M")
         if digest
         else ""
     )
@@ -306,9 +307,7 @@ async def _wake_batch(pending):
     after = 0
     size = _MAX_NODES + 4
     while len(pairs) < size:
-        jobs = await (
-            pending.filter(id__gt=after).select_for_update().order_by("id").limit(size)
-        )
+        jobs = await pending.filter(id__gt=after).order_by("id").limit(size)
         if len(jobs) + len(pairs) <= 3:
             return []
         if not jobs:
@@ -326,22 +325,45 @@ async def _wake_batch(pending):
     return sorted(pairs[:size], key=lambda p: (p[1].published, p[0].id))
 
 
-async def _forward(seed) -> tuple[set[int], int]:
+async def _forward(seed, digests: dict) -> tuple[set[int], int]:
     """同一休眠批次和目标共享一条合并转发；提交前后分别原子更新状态。"""
     prefix = seed.reason.rpartition(":")[0] + ":"
     now = int(time.time())
     bot_id, mode, peer = destination(seed.target)
     group = peer if mode == "group" else None
+    pending = BiliDelivery.filter(
+        target=seed.target,
+        reason__startswith=prefix,
+        state__in=_PENDING,
+        replay="",
+        operator="",
+        due__lte=now,
+    )
+    entries = await _wake_batch(pending)
+    if not entries:
+        return set(), 0
+    bot = PlatformUtils.resolve_bot(bot_id, "qq_client")
+    missing = [
+        (event, source_label(sub))
+        for _, event, sub in entries
+        if event.id not in digests
+    ]
+    if (
+        missing
+        and isinstance(bot, Bot)
+        and str(bot.self_id) == bot_id
+        and await allowed(seed.target)
+    ):
+        try:
+            digests.update(await asyncio.wait_for(render_digests(missing), 18))
+        except Exception as exc:
+            logger.warning(f"B站订阅摘要出图失败：{type(exc).__name__}")
+
+    # 下载与出图期间不持有写锁。提交前重新核对可发送条目、直播场次及目标策略。
     async with write_lock, in_transaction() as db:
-        pending = BiliDelivery.filter(
-            target=seed.target,
-            reason__startswith=prefix,
-            state__in=_PENDING,
-            replay="",
-            operator="",
-            due__lte=now,
-        ).using_db(db)
-        entries = await _wake_batch(pending)
+        now = int(time.time())
+        pending = pending.using_db(db)
+        entries = await _wake_batch(pending.select_for_update())
         if not entries:
             return set(), 0
         batch = [job for job, _, _ in entries]
@@ -360,8 +382,11 @@ async def _forward(seed) -> tuple[set[int], int]:
             return ids, 0
         try:
             nodes = [
-                _text(
-                    event, event.payload.get("author") or source_label(sub), digest=True
+                _message(
+                    event,
+                    event.payload.get("author") or source_label(sub),
+                    digests.get(event.id),
+                    digest=True,
                 )
                 for _, event, sub in entries
             ]
@@ -411,6 +436,7 @@ async def drain() -> int:
             .limit(limit("DELIVERY_LIMIT", 1, 40))
         )
         cache = {}
+        digests = {}
         sent = 0
         handled = set()
         for job in jobs:
@@ -419,7 +445,7 @@ async def drain() -> int:
             if job.id in handled:
                 continue
             if job.reason.startswith("wake:"):
-                ids, count = await _forward(job)
+                ids, count = await _forward(job, digests)
                 handled.update(ids)
                 sent += count
                 if job.id in handled:

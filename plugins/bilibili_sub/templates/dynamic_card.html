@@ -1,46 +1,169 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="{{ 'night' if night else '' }}">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
-<style>
-* {box-sizing:border-box}
-body {margin:0; padding:18px; font-family:"Microsoft YaHei",sans-serif;color:#252941;
-      background:linear-gradient(115deg,#fbe7ee,#def4ff)}
-article {background:white; border:1px solid #dce3ed; border-radius:21px; padding:24px; overflow-wrap:anywhere}
-header,footer {display:flex; align-items:center; gap:14px}
-header img,.seal {width:56px; height:56px; border-radius:50%; object-fit:cover}
-.seal {background:#ffe1ec; color:#af335f; text-align:center; font:bold 26px/56px sans-serif}
-header div {min-width:0}
-strong {font-size:21px}
-time {color:#72778a; display:block; margin-top:4px; font-size:15px}
-small {margin-left:auto; flex:none; color:#ae3564; background:#fff0f5; padding:6px 14px; border-radius:15px; font-size:15px}
-h2 {margin:18px 0 8px; line-height:1.4; font-size:24px}
-p {white-space:pre-wrap; font-size:19px; line-height:1.65; margin:14px 0 0}
-section {display:grid; grid-template-columns:repeat(3, 1fr); gap:6px; margin-top:16px}
-section.double {grid-template-columns:repeat(2, 1fr)}
-section.single {display:block}
-section img {width:100%; display:block; border-radius:10px; aspect-ratio:1; object-fit:cover}
-section.single img {aspect-ratio:auto; max-height:670px; object-fit:contain}
-footer {margin-top:22px; color:#747988; font-size:15px}
-footer::before {content:""; height:1px; flex:1; background:#eeeef5}
-</style>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: file:; font-src file:">
+<style>{% include './push.css' %}</style>
 </head>
-<body>
-<article>
-  <header>
-    {% if face %}<img src="{{ face|e }}">{% else %}<span class="seal">B</span>{% endif %}
-    <div><strong>{{ author|e }}</strong><time>{{ time|e }}</time></div>
-    <small>{{ label|e }}</small>
-  </header>
-  {% if title %}<h2>{{ title|e }}</h2>{% endif %}
-  {% if body %}<p>{{ body|e }}</p>{% endif %}
-  {% if pictures %}
-  <section class="{{ 'single' if pictures|length == 1 else 'double' if pictures|length in (2,4) else '' }}">
-    {% for image in pictures %}<img src="{{ image|e }}">{% endfor %}
-  </section>
+{% macro icon(key, size=22, color='') -%}
+<svg viewBox="0 0 24 24" width="{{ size }}" height="{{ size }}" fill="none"
+     stroke="{{ color or ('#c9bdd9' if night else '#826e7c') }}"
+     stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+  {% if key == 'like' %}
+  <path d="M3 10h4v11H3zM7 11c3-3 4-5 4-8 3-1 4 1 4 3l-1 4h5c2 0 3 1 2 4l-2 6q-.4 1-2 1H7"/>
+  {% elif key == 'comment' %}
+  <path d="M3 7q0-4 4-4h10q4 0 4 4v8q0 4-4 4h-5l-5 3v-3q-4 0-4-4zM8 9h8m-8 5h5"/>
+  {% elif key == 'forward' %}
+  <path d="M3 20c0-8 4-12 11-12V3l8 8-8 8v-5c-5 0-8 1-11 6z"/>
+  {% elif key == 'play' or key == 'video' %}
+  <rect x="2" y="4" width="20" height="16" rx="5"/>
+  <path d="M10 9v6l5-3z"/>
+  {% elif key == 'danmaku' %}
+  <rect x="2" y="4" width="20" height="16" rx="4"/>
+  <path d="M6 9h5m4 0h3M6 15h2m4 0h6"/>
+  {% elif key == 'live' %}
+  <path d="M3 10v4m4-8v12m5-15v18m5-15v12m4-8v4" stroke-width="2.6"/>
+  {% elif key == 'season' %}
+  <path d="M3 10h18v8q0 3-3 3H6q-3 0-3-3zM3 10 2 6l18-4 1 4zM7 5l3 3m4-4 3 3m-7 8h4"/>
+  {% elif key == 'room' %}
+  <path d="M9 3 6 21M18 3l-3 18M4 9h17M3 15h17"/>
+  {% else %}
+  <path d="M10 3c1 6 2 8 8 9-6 1-7 3-8 9-1-6-2-8-8-9 6-1 7-3 8-9zM19 2v5m-2.5-2.5h5"/>
   {% endif %}
-  <footer>哔哩哔哩 · 真寻订阅</footer>
+</svg>
+{%- endmacro %}
+{% macro rich(parts) -%}
+{% if parts %}<div class="prose">
+  {%- for part in parts -%}
+    {%- if part.icon -%}<img class="emote" src="{{ part.icon }}" alt="{{ part.text|e }}">
+    {%- elif part.link -%}<span class="mention">{{ part.text|e }}</span>
+    {%- else -%}{{ part.text|e }}{%- endif -%}
+  {%- endfor -%}
+</div>{% endif %}
+{%- endmacro %}
+{% macro gallery(images) -%}
+{% if images %}
+<div class="gallery {{ 'single' if images|length == 1 else 'pair' if images|length in (2, 4) else '' }}">
+  {% for img in images %}<img src="{{ img }}">{% endfor %}
+</div>
+{% endif %}
+{%- endmacro %}
+{% macro media_cover(src, duration='') -%}
+<div class="wide">
+  <img src="{{ src }}">
+  {% if duration %}<span class="duration">{{ duration|e }}</span>{% endif %}
+</div>
+{%- endmacro %}
+{% macro playback(info, has_image) -%}
+{% if info.play or info.danmaku or (info.duration and not has_image) %}
+<div class="playback">
+  {% if info.play %}<span>{{ icon('play', 19) }}{{ info.play|e }} 播放</span>{% endif %}
+  {% if info.danmaku %}<span>{{ icon('danmaku', 19) }}{{ info.danmaku|e }} 弹幕</span>{% endif %}
+  {% if info.duration and not has_image %}<span>时长 {{ info.duration|e }}</span>{% endif %}
+</div>
+{% endif %}
+{%- endmacro %}
+{% macro original() -%}
+<aside class="quote">
+  <div class="original">{{ icon('forward', 19, '#679bd7') }}<span>{{ ('@' ~ quote.author if quote.author else '原动态')|e }}</span></div>
+  {% if quote.video %}
+  <div class="preview">
+    {% if quote.pictures %}{{ media_cover(quote.pictures[0], quote.video.duration) }}{% endif %}
+    <div class="caption">
+      {% if quote.title %}<h3>{{ quote.title|e }}</h3>{% endif %}
+      {{ playback(quote.video, quote.pictures) }}
+    </div>
+  </div>
+  {{ rich(quote.runs) }}
+  {% else %}
+    {% if quote.title %}<h3>{{ quote.title|e }}</h3>{% endif %}
+    {{ rich(quote.runs) }}
+    {{ gallery(quote.pictures) }}
+    {% if not (quote.title or quote.runs or quote.pictures) %}<div class="hint">请打开原动态查看内容</div>{% endif %}
+  {% endif %}
+</aside>
+{%- endmacro %}
+{% set accent = {'dynamic':'#feb1cd','video':'#94d6ff','live':'#ff9aab','season':'#86dfcd'} if night
+            else {'dynamic':'#bb3767','video':'#236da6','live':'#c72950','season':'#16776f'} %}
+{% set tag = {'video':'视频投稿','live':'正在直播','season':'番剧更新'}.get(kind,
+              {'图文':'图文动态','文字':'文字动态','转发':'转发动态'}.get(label, label)) %}
+<body class="{{ kind }}{{ ' compact' if digest else '' }}">
+{% if digest %}
+<article class="digest">
+  <div class="summary">
+    <header><b class="tag">{{ label|e }}</b><strong>{{ author|e }}</strong><time>{{ time }}</time></header>
+    {% if summary %}<h3>{{ summary|e }}</h3>{% endif %}
+  </div>
+  {% if thumb %}<img class="thumb{{ ' portrait' if portrait else '' }}" src="{{ thumb }}">{% endif %}
 </article>
+{% else %}
+<article class="post">
+  <header class="mast">
+    {% if kind != 'season' %}
+    {% if face %}<img class="avatar" src="{{ face }}">{% else %}<div class="avatar monogram">{{ author[:1]|e }}</div>{% endif %}
+    <div class="byline">
+      <strong>{{ author|e }}</strong>
+      <time>{{ time }}{{ ' 开播' if kind == 'live' else '' }}</time>
+    </div>
+    {% endif %}
+    <div class="tag">{{ icon(kind, 24, accent[kind]) }}{{ tag|e }}</div>
+    {% if kind == 'season' %}<time>{{ time }}</time>{% endif %}
+  </header>
+  <main>
+    {% if kind == 'season' %}
+      <div class="series">
+        {% if poster %}<img class="poster" src="{{ poster }}">{% endif %}
+        <div class="caption">
+          <h2>{{ author|e }}</h2>
+          {% if episode %}<div class="episode">{{ episode|e }}</div>{% endif %}
+          {% if subtitle %}<h3>{{ subtitle|e }}</h3>{% endif %}
+        </div>
+      </div>
+      {% if pictures %}{{ media_cover(pictures[0]) }}{% endif %}
+    {% elif kind == 'live' %}
+      {% if title %}<h2>{{ title|e }}</h2>{% endif %}
+      {% if area or room %}
+      <div class="details">
+        {% if area %}<span class="area">{{ area|e }}</span>{% endif %}
+        {% if room %}<span>{{ icon('room', 17) }}直播间 {{ room|e }}</span>{% endif %}
+      </div>
+      {% endif %}
+      {% if pictures %}{{ media_cover(pictures[0]) }}{% endif %}
+    {% elif kind == 'video' %}
+      {% if pictures %}{{ media_cover(pictures[0], video.duration) }}{% endif %}
+      {% if title %}<h2>{{ title|e }}</h2>{% endif %}
+      {{ playback(video, pictures) }}
+      {{ rich(runs) }}
+    {% else %}
+      {% if title %}<h2>{{ title|e }}</h2>{% endif %}
+      {{ rich(runs) }}
+      {{ gallery(pictures) }}
+      {% if quote %}{{ original() }}{% endif %}
+      {% if not (title or runs or pictures or quote) %}<div class="hint">请打开原动态查看内容</div>{% endif %}
+      {% if stats %}
+      <div class="reactions">
+        {% for key, name in [('forward','转发'), ('comment','评论'), ('like','点赞')] %}
+          {% if stats[key] %}<span>{{ icon(key) }}{{ name }} <b>{{ stats[key]|e }}</b></span>{% endif %}
+        {% endfor %}
+      </div>
+      {% endif %}
+    {% endif %}
+  </main>
+</article>
+{% set mascot = asset('ui/mahiro/' ~ ('night/127657930.webp' if night else 'day/126833712.webp')) %}
+<div class="signature">
+  <div class="brand">
+    <svg viewBox="0 0 36 32" width="30" height="27" fill="none" stroke="{{ '#f5aac6' if night else '#993958' }}" stroke-width="2.4" stroke-linecap="round">
+      <path d="m10 2 5 5m11-5-5 5M9 28v2m18-2v2"/>
+      <rect x="2" y="7" width="32" height="21" rx="6" fill="{{ '#402b41' if night else '#ffdae6' }}"/>
+      <path d="M10 15v3m16-3v3m-10 1q2 3 4 0"/>
+    </svg>
+    哔哩哔哩 · 真寻订阅
+  </div>
+  <div class="rule"></div>
+  {% include 'partials/_footer.html' ignore missing %}
+  {% if mascot %}<div class="mascot"><img src="{{ mascot }}"></div>{% endif %}
+</div>
+{% endif %}
 </body>
 </html>

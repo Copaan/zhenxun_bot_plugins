@@ -1,0 +1,192 @@
+@font-face {
+  font-family: "AlibabaHealthFont2";
+  src: url("{{ asset('fonts/AlibabaHealthFont2.0CN-85B.ttf') }}");
+  font-weight: 700;
+}
+* { box-sizing: border-box }
+html {
+  --bg: #fdeef3;
+  --paper: #fff;
+  --tint: #fff5f8;
+  --line: #efdfeb;
+  --ink: #3a2a33;
+  --sub: #735d6c;
+  --muted: #866b7a;
+  --primary: #ad2356;
+  --link: #2771a3;
+  --shadow: 0 5px 15px rgba(173,20,87,.09);
+  --border: transparent;
+  --dots: rgba(222,109,153,.13);
+  --color-primary: #9a526d;
+}
+html.night {
+  --bg: #15131c;
+  --paper: #211d2d;
+  --tint: #2e273c;
+  --line: #42364f;
+  --ink: #f5eff8;
+  --sub: #d2c8db;
+  --muted: #baadc9;
+  --primary: #ffa1c6;
+  --link: #91d6ff;
+  --shadow: none;
+  --border: #3a324b;
+  --dots: rgba(240,136,182,.11);
+  --color-primary: #ce9fbf;
+}
+html, body { margin: 0; background: var(--bg) }
+body {
+  padding: 20px 20px 0;
+  font: 18px/1.5 "AlibabaHealthFont2","Microsoft YaHei",sans-serif;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  background-image: radial-gradient(var(--dots) 1.3px, transparent 1.5px);
+  background-size: 14px 14px;
+}
+.dynamic { --accent: #bb3767; --light: #ffedf5; --pop: #f97caa; --end: #ffcd97 }
+.video { --accent: #236da6; --light: #e5f5ff; --pop: #67b8f2; --end: #90ddde }
+.live { --accent: #c72950; --light: #ffeaef; --pop: #ff597c; --end: #ffb085 }
+.season { --accent: #16776f; --light: #e0f7ef; --pop: #64c5b8; --end: #a2d8ff }
+.night .dynamic { --accent: #feb1cd; --light: #422840 }
+.night .video { --accent: #94d6ff; --light: #26374e }
+.night .live { --accent: #ff9aab; --light: #49273b }
+.night .season { --accent: #86dfcd; --light: #213c40 }
+img, svg { display: block; flex: none }
+h2, h3 { line-height: 1.42; margin: 0; font-weight: 700 }
+h2 { font-size: 26px }
+h3 { font-size: 21px }
+h2, .preview h3 { -webkit-line-clamp: 3; overflow: hidden; max-height: 4.26em }
+time { display: block; flex: none; color: var(--muted); font-size: 16px }
+article {
+  background: var(--paper);
+  box-shadow: var(--shadow);
+  border-radius: 24px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.post::before {
+  content: "";
+  display: block;
+  height: 5px;
+  background: linear-gradient(90deg, var(--pop), var(--end));
+}
+header, .tag, .reactions, .playback, .details, .original, .brand, .signature,
+.details span, .reactions span, .playback span, .series, .digest {
+  display: flex;
+  align-items: center;
+}
+.mast {
+  gap: 15px;
+  padding: 22px 25px 18px;
+  background: linear-gradient(180deg, var(--light), var(--paper));
+}
+.avatar {
+  width: 62px;
+  height: 62px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 3px solid var(--paper);
+  box-shadow: 0 0 0 1px var(--pop);
+}
+.monogram {
+  display: grid;
+  place-content: center;
+  flex: none;
+  background: var(--light);
+  color: var(--accent);
+  font-size: 30px;
+}
+.byline, .summary, .caption { flex: 1; min-width: 0 }
+header strong { display: block; font-size: 24px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden }
+.tag {
+  flex: none;
+  gap: 7px;
+  padding: 6px 14px;
+  border-radius: 19px;
+  background: var(--light);
+  color: var(--accent);
+  font-size: 18px;
+  font-weight: 700;
+}
+main { padding: 0 25px 24px }
+main > * + * { margin-top: 15px }
+.prose { font-size: 21px; line-height: 1.62; white-space: pre-wrap }
+.prose .mention, .original { color: var(--link) }
+.emote { width: 29px; height: 29px; display: inline-block; vertical-align: middle }
+.hint { color: var(--muted); font-size: 17px }
+.gallery {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 7px;
+}
+.gallery.pair { grid-template-columns: repeat(2, 1fr) }
+.gallery img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 12px }
+.gallery.single { display: flex; justify-content: center; background: var(--tint); border-radius: 12px }
+.gallery.single img { aspect-ratio: auto; max-height: 700px; object-fit: contain }
+.quote {
+  background: var(--tint);
+  border-radius: 5px 16px 16px 5px;
+  border-left: 4px solid var(--pop);
+  padding: 15px 18px 17px;
+}
+.original { font-size: 19px; gap: 8px }
+.original span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.quote > * + * { margin-top: 10px }
+.quote .prose, .video .prose { font-size: 18px; color: var(--sub) }
+.preview { display: flex; align-items: center; gap: 16px }
+.preview .wide { width: 204px; flex: none }
+.preview .wide img { height: 126px; object-fit: cover }
+.preview .playback { flex-wrap: wrap; gap: 8px 14px; font-size: 15px; margin-top: 10px }
+.reactions {
+  justify-content: space-around;
+  gap: 12px;
+  margin-top: 21px;
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+  color: var(--muted);
+  font-size: 17px;
+}
+.reactions span { gap: 7px }
+.reactions b { font-size: 19px; color: var(--primary) }
+.night .reactions b { color: #7fe3d4 }
+.wide { position: relative; display: flex; justify-content: center; overflow: hidden; border-radius: 15px; background: var(--tint) }
+.wide img { width: 100%; max-height: 440px; object-fit: contain }
+.duration {
+  position: absolute;
+  bottom: 11px;
+  right: 12px;
+  padding: 1px 9px 2px;
+  font-size: 17px;
+  border-radius: 7px;
+  color: white;
+  background: rgba(20,16,35,.82);
+}
+.preview .duration { font-size: 15px; bottom: 6px; right: 6px; padding: 1px 6px }
+.playback, .details { font-size: 17px; color: var(--muted); gap: 22px }
+.playback span, .details span { gap: 6px }
+.video .playback, .live .details { margin-top: 9px }
+.details { flex-wrap: wrap; gap: 7px 15px }
+.area { background: var(--light); padding: 3px 10px; border-radius: 8px; color: var(--accent); max-width: 100% }
+.season .mast { justify-content: space-between }
+.series { gap: 24px }
+.poster { width: 142px; height: 190px; object-fit: cover; border-radius: 12px; box-shadow: var(--shadow) }
+.episode { font-size: 31px; color: var(--accent); margin: 10px 0 1px; -webkit-line-clamp: 2; overflow: hidden; max-height: 3em }
+.series h3 { color: var(--sub); font-weight: 400 }
+.signature { gap: 14px; height: 66px; padding: 0 9px }
+.brand { font-size: 16px; color: var(--primary); gap: 8px }
+.rule { flex: 1; height: 1px; background: var(--line) }
+.signature .footer-container { padding: 0; text-align: right }
+.signature .footer-container p { margin: 0 }
+.signature .timestamp { font-size: 12px }
+.signature .timestamp::before { content: "生成于 " }
+.mascot { width: 66px; height: 66px; overflow: hidden }
+.mascot img { width: 100%; margin-top: 5px }
+.compact { padding: 9px }
+.digest { padding: 15px 18px; border-radius: 17px; border-left: 5px solid var(--pop); gap: 16px }
+.digest header { gap: 10px }
+.digest .tag { font-size: 16px; padding: 2px 9px; border-radius: 8px }
+.digest strong { flex: 1; min-width: 0; font-size: 19px }
+.digest time { font-size: 15px }
+.digest h3 { margin-top: 8px; font-size: 19px; line-height: 1.38; max-height: 2.8em; -webkit-line-clamp: 2; overflow: hidden }
+.thumb { width: 108px; height: 86px; object-fit: cover; border-radius: 10px }
+.thumb.portrait { width: 72px; height: 72px; border-radius: 50% }

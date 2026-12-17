@@ -1,6 +1,7 @@
 """按订阅通道独立调度。网络读取在事务之外，所有路径复用同一套入队逻辑。"""
 
 import asyncio
+from contextlib import suppress
 from hashlib import sha256
 import time
 
@@ -10,7 +11,7 @@ from zhenxun.services.log import logger
 
 from . import client, ledger
 from .auth import accounts, app, web
-from .channels import Page, Unavailable, live_start, number, require
+from .channels import Page, Unavailable, live_info, live_start, number, require
 from .config import limit, setting, sleep_window, sleeping
 from .model import BiliBinding, BiliCursor, BiliDelivery, BiliHint, BiliSub
 from .subscriptions import (
@@ -271,11 +272,10 @@ async def _room(cur, sub, row, interval):
         require(not sub.room_id or rid == sub.room_id, "wrong_room")
         state = row.get("live_status")
         require(type(state) is int and state in (0, 1, 2), "live_state")
+        start = 0
         if state == 1:
-            try:
+            with suppress(Unavailable):
                 start = live_start(row.get("live_time"))
-            except Unavailable:
-                start = 0
             if start and cur.state == "live" and cur.anchors == [f"live:{rid}:{start}"]:
                 await BiliCursor.filter(id=cur.id, revision=cur.revision).update(
                     checked=int(time.time()),
@@ -287,6 +287,13 @@ async def _room(cur, sub, row, interval):
                 return 0
         if state == 1 or cur.anchors:
             _, page = await client.room_info(rid, sub.uid)
+            if state == 1 and page.items and page.room == rid:
+                item = page.items[0]
+                for key, value in live_info(row).items():
+                    if not item.payload.get(key) and (
+                        key in ("author", "avatar") or item.published == start
+                    ):
+                        item.payload[key] = value
         else:
             page = Page([], state="loop" if state == 2 else "offline", room=rid)
         return await ledger.accept(cur, sub, page, interval)

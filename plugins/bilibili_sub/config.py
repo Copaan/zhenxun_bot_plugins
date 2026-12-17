@@ -23,7 +23,7 @@ SETTINGS = {
     "SLEEP_TIME_RANGE": ("01:00-07:30", "休眠时段，使用本机时间 HH:MM-HH:MM"),
     "COLLECT_DURING_SLEEP": (False, "休眠期间继续采集，仅暂停发送"),
     "ENABLE_AD_FILTER": (True, "过滤含推广标记和商品卡片的动态"),
-    "ENABLE_DYNAMIC_IMAGE": (False, "在动态卡片中显示配图"),
+    "ENABLE_DYNAMIC_IMAGE": (True, "在动态、转发和合并摘要中显示动态配图"),
     "DEFAULT_UP_PUSH_TYPES": (["dynamic", "video"], "新增 UP 订阅的默认类型"),
     "DEFAULT_LIVE_PUSH_TYPES": (["live"], "新增直播订阅的默认类型"),
     "CACHE_TTL_DAYS": (15, "卡片素材缓存保留天数"),

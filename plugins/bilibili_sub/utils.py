@@ -6,18 +6,21 @@ from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+import re
 import time
 
 import aiohttp
 from PIL import Image
 
 from zhenxun import ui
+from zhenxun.services.help_service import is_night_mode
 from zhenxun.services.network_proxy import proxy_runtime
 
 from .channels import CST, picture
 from .config import CACHE_DIR, MODULE, limit, setting
 
 TEMPLATE = Path(__file__).parent / "templates" / "dynamic_card.html"
+_resize_slots = asyncio.Semaphore(3)
 
 
 def _compact(data: bytes, path: Path, size: int = 960) -> bytes:
@@ -26,18 +29,22 @@ def _compact(data: bytes, path: Path, size: int = 960) -> bytes:
             return b""
         pic.thumbnail((size, size))
         out = BytesIO()
-        pic.convert("RGB").save(out, format="JPEG", quality=85)
+        if path.suffix == ".png":
+            pic.convert("RGBA").save(out, format="PNG")
+        else:
+            pic.convert("RGB").save(out, format="JPEG", quality=85)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(out.getvalue())
     return out.getvalue()
 
 
-async def _cached(session, url: str, uid: int = 0) -> str:
+async def _cached(session, url: str, uid: int = 0, *, emoji=False) -> str:
     safe = picture(url)
     if uid:
         path = CACHE_DIR / ("avatars" if uid > 0 else "covers") / f"{abs(uid)}.jpg"
     elif safe:
-        path = CACHE_DIR / "cards" / (sha256(safe.encode()).hexdigest() + ".jpg")
+        ext = ".png" if emoji else ".jpg"
+        path = CACHE_DIR / "cards" / (sha256(safe.encode()).hexdigest() + ext)
     else:
         return ""
     try:
@@ -66,14 +73,15 @@ async def _cached(session, url: str, uid: int = 0) -> str:
                     if len(body) + len(chunk) > 4 * 1024 * 1024:
                         return ""
                     body.extend(chunk)
-                data = await asyncio.to_thread(
-                    _compact, bytes(body), path, 112 if uid else 960
-                )
+                size = 64 if emoji else 112 if uid else 960
+                async with _resize_slots:
+                    data = await asyncio.to_thread(_compact, bytes(body), path, size)
         if uid and len(data) >= 24000:
             return ""
-        return (
-            "data:image/jpeg;base64," + base64.b64encode(data).decode() if data else ""
-        )
+        if not data:
+            return ""
+        mime = "png" if emoji else "jpeg"
+        return f"data:image/{mime};base64," + base64.b64encode(data).decode()
     except Exception:
         return ""
 
@@ -122,14 +130,12 @@ async def render_list(entries: list[dict], page: int, total: int) -> bytes:
     )
 
 
-async def render(event, name: str) -> bytes:
-    """只复用不带目标信息或 @ 的内容卡。"""
-    data = event.payload
-    urls = (
-        data.get("images", [])
-        if event.kind != "dynamic" or setting("ENABLE_DYNAMIC_IMAGE")
-        else []
-    )
+async def _media(urls: list[str], icons: list[str]) -> dict[str, str]:
+    """同批素材去重后并发读取，只把本地图片交给渲染器。"""
+    emojis = list(dict.fromkeys(filter(None, icons)))[:8]
+    wanted = dict.fromkeys(filter(None, [*urls, *emojis]))
+    if not wanted:
+        return {}
     async with (
         proxy_runtime.request_scope(owner=MODULE),
         aiohttp.ClientSession(
@@ -139,22 +145,142 @@ async def render(event, name: str) -> bytes:
             connector=aiohttp.TCPConnector(limit=4),
         ) as session,
     ):
-        face, *pictures = await asyncio.gather(
-            _cached(session, data.get("avatar", "")),
-            *(_cached(session, url) for url in urls[:9]),
+        images = await asyncio.gather(
+            *(_cached(session, url, emoji=url in emojis) for url in wanted)
         )
+    return dict(zip(wanted, images))
+
+
+def _short(value: str, limit: int) -> str:
+    return value if len(value) <= limit else value[: limit - 1].rstrip() + "…"
+
+
+def _runs(data: dict, limit: int) -> list[dict]:
+    """按整段正文限制行数和长度，保留表情的文字替代内容。"""
+    plain = data.get("comment", data.get("body", ""))
+    runs = data.get("runs") or [{"text": plain}]
+    result = []
+    breaks = 8
+    for run in runs:
+        value = re.sub(
+            r"[\x00-\x09\x0b-\x1f\x7f]", " ", run["text"].replace("\r\n", "\n")
+        )
+        value = re.sub(r"\n{3,}", "\n\n", value)
+        lines = value.split("\n", breaks)
+        lines[-1] = lines[-1].replace("\n", " ")
+        breaks -= len(lines) - 1
+        value = "\n".join(lines)
+        if value:
+            result.append(dict(run, text=_short(value, limit)))
+            limit -= len(value)
+            if limit <= 0:
+                break
+    return result
+
+
+def _pictures(event, data: dict) -> list[str]:
+    if event.kind == "dynamic" and not setting("ENABLE_DYNAMIC_IMAGE"):
+        return []
+    return [url for url in data.get("images", [])[:9] if url]
+
+
+async def render(event, name: str) -> bytes:
+    """按内容类型渲染，不把接收会话和全体提醒写入共享卡片。"""
+    data = event.payload
+    quote = data.get("quote") or {}
+    runs = _runs(data, 140 if event.kind == "video" else 750)
+    quoted = _runs(quote, 150 if quote.get("video") else 420)
+    images = _pictures(event, data)
+    originals = _pictures(event, quote)[: 9 - len(images)]
+    face = data.get("avatar", "")
+    poster = data.get("cover", "") if event.kind == "season" else ""
+    media = await _media(
+        [face, poster, *images, *originals],
+        [r["icon"] for r in runs + quoted if "icon" in r],
+    )
+    for run in runs + quoted:
+        run["icon"] = media.get(run.get("icon", ""))
+    pictures = [media[url] for url in images if media[url] and url != poster]
+    episode = data.get("episode", "")
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", episode):
+        episode = f"第 {episode} 话"
     context = {
+        "kind": event.kind,
+        "night": is_night_mode(),
         "author": data.get("author") or name,
         "time": datetime.fromtimestamp(event.published, CST).strftime("%Y-%m-%d %H:%M"),
         "label": data["label"],
         "title": data.get("title", ""),
-        "body": data.get("body", "")[:750],
-        "face": face,
-        "pictures": [p for p in pictures if p],
+        "runs": runs,
+        "face": media.get(face),
+        "pictures": pictures,
+        "stats": data.get("stats") or {},
+        "quote": quote
+        and {
+            "author": quote.get("author", ""),
+            "title": quote.get("title", ""),
+            "runs": quoted,
+            "pictures": [media[url] for url in originals if media[url]],
+            "video": quote.get("video"),
+        },
+        "video": data.get("video") or {},
+        "area": data.get("area", ""),
+        "room": data.get("room", ""),
+        "poster": media.get(poster),
+        "episode": episode,
+        "subtitle": data.get("subtitle", "") if episode else data.get("title", ""),
     }
     return await ui.render(
-        ui.template(TEMPLATE, data=context), viewport={"width": 640, "height": 10}
+        ui.template(TEMPLATE, data=context), viewport={"width": 680, "height": 10}
     )
+
+
+def _digest_line(data: dict) -> str:
+    """优先用标题或正文摘要，纯图片动态提示查看原图。"""
+    value = data.get("title") or data.get("body") or ""
+    if not value and data.get("label") == "图文" and data.get("images"):
+        return "打开原文查看图片"
+    return _short(" ".join(value.split()), 100)
+
+
+async def render_digests(entries: list[tuple]) -> dict[int, bytes]:
+    """为合并转发生成每条最多一张缩略图的短卡，单条失败不影响其他节点。"""
+    cards = {}
+    urls = {}
+    night = is_night_mode()
+    for event, _ in entries:
+        data = event.payload
+        images = _pictures(event, data) or _pictures(event, data.get("quote") or {})
+        urls[event.id] = (
+            images[0] if images else data.get("cover") or data.get("avatar", "")
+        )
+    media = await _media(list(urls.values()), [])
+    for event, name in entries:
+        data = event.payload
+        url = urls[event.id]
+        context = {
+            "digest": True,
+            "night": night,
+            "kind": event.kind,
+            "label": data["label"],
+            "author": data.get("author") or name,
+            "time": datetime.fromtimestamp(event.published, CST).strftime(
+                "%m-%d %H:%M"
+            ),
+            "summary": _digest_line(data),
+            "thumb": media.get(url),
+            "portrait": url == data.get("avatar"),
+        }
+        try:
+            cards[event.id] = await ui.render(
+                ui.template(TEMPLATE, data=context),
+                viewport={"width": 560, "height": 10},
+                device_scale_factor=1.25,
+                quality=82,
+            )
+        except Exception:
+            continue
+    return cards
 
 
 def clear_cache():

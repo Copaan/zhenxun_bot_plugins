@@ -159,24 +159,110 @@ def visible(card: dict) -> bool:
     )
 
 
-def _summary(mods: dict) -> tuple[str, str, list[str]]:
+def _count(value) -> str:
+    """只展示上游提供的非负计数，保留已格式化的万、亿单位。"""
+    raw = str(value).strip() if type(value) in (str, int) else ""
+    if re.fullmatch(r"\d{1,9}(?:\.\d{1,2})?[万亿]", raw):
+        return raw
+    if not re.fullmatch(r"[0-9]{1,18}", raw):
+        return ""
+    n = int(raw)
+    for base, unit in ((100_000_000, "亿"), (10_000, "万")):
+        if n >= base:
+            return f"{n / base:.1f}".removesuffix(".0") + unit
+    return str(n)
+
+
+def _video_info(video: dict) -> dict:
+    """统一投稿列表的秒数、动态中的时长文本与公开播放数据。"""
+    duration = (
+        video.get("duration_text") or video.get("duration") or video.get("length")
+    )
+    stamp = str(duration).strip() if type(duration) in (str, int) else ""
+    if re.fullmatch("[0-9]{1,7}", stamp) and int(stamp):
+        hours, rest = divmod(int(stamp), 3600)
+        stamp = (f"{hours:02}:" if hours else "") + f"{rest // 60:02}:{rest % 60:02}"
+    elif not re.fullmatch(r"(?:[0-9]{1,4}:)?[0-9]{1,2}:[0-5][0-9]", stamp):
+        stamp = ""
+    info = {"duration": stamp}
+    stat = video.get("stat")
+    if video.get("stat_hidden") in (True, "1") or (
+        isinstance(stat, dict) and stat.get("hidden")
+    ):
+        return info
+    for key, alias in (("play", "view"), ("danmaku", "video_review")):
+        for source in (stat, video):
+            if isinstance(source, dict) and (
+                value := _count(source.get(key)) or _count(source.get(alias))
+            ):
+                info[key] = value
+                break
+    return info
+
+
+def _rich_runs(desc: dict, body: str) -> list[dict]:
+    """仅保留与过滤正文一致的富文本片段，不存跳转地址和原始节点。"""
+    nodes = desc.get("rich_text_nodes")
+    if not nodes and isinstance(raw := desc.get("text"), str) and "\n" in raw:
+        nodes = [{"text": raw}]
+    if not body or not isinstance(nodes, list) or len(nodes) > 80:
+        return []
+    runs = []
+    size = 0
+    for node in nodes:
+        if not isinstance(node, dict):
+            return []
+        content = node.get("text") or node.get("orig_text")
+        if not isinstance(content, str):
+            return []
+        size += len(content)
+        if size > 1800:
+            return []
+        run: dict = {"text": content}
+        kind = node.get("type")
+        if kind == "RICH_TEXT_NODE_TYPE_EMOJI":
+            emoji = node.get("emoji")
+            if isinstance(emoji, dict) and (icon := picture(emoji.get("icon_url"))):
+                run["icon"] = icon
+        elif kind in (
+            "RICH_TEXT_NODE_TYPE_AT",
+            "RICH_TEXT_NODE_TYPE_TOPIC",
+            "RICH_TEXT_NODE_TYPE_WEB",
+            "RICH_TEXT_NODE_TYPE_BV",
+            "RICH_TEXT_NODE_TYPE_LOTTERY",
+        ):
+            run["link"] = True
+        runs.append(run)
+    if not any(len(run) > 1 or "\n" in run["text"] for run in runs):
+        return []
+    if text("".join(r["text"] for r in runs), 1800) != body:
+        return []
+    return runs
+
+
+def _summary(mods: dict) -> dict:
     dynamic = mods.get("module_dynamic") or {}
     major = dynamic.get("major") or {}
     opus = major.get("opus") or {}
     media = major.get("archive") or major.get("article") or major.get("common") or {}
-    body = (
-        (dynamic.get("desc") or {}).get("text")
-        or (opus.get("summary") or {}).get("text")
-        or media.get("desc")
-    )
+    desc = dynamic.get("desc") or {}
+    if not desc.get("text"):
+        desc = opus.get("summary") or {}
+    body = text(desc.get("text") or media.get("desc"), 1800)
     covers = [media.get("cover"), *(media.get("covers") or [])]
-    covers.extend(p.get("url") for p in (opus.get("pics") or []))
-    covers.extend(p.get("src") for p in ((major.get("draw") or {}).get("items") or []))
-    return (
-        text(opus.get("title") or media.get("title")),
-        text(body, 1800),
-        [url for p in covers[:10] if (url := picture(p))][:9],
-    )
+    drawings = (major.get("draw") or {}).get("items") or []
+    covers.extend(p.get("url") for p in (opus.get("pics") or []) if isinstance(p, dict))
+    covers.extend(p.get("src") for p in drawings if isinstance(p, dict))
+    result = {
+        "title": text(opus.get("title") or media.get("title")),
+        "body": body,
+        "images": [url for p in covers[:10] if (url := picture(p))][:9],
+    }
+    if runs := _rich_runs(desc, body):
+        result["runs"] = runs
+    if major.get("archive"):
+        result["video"] = _video_info(media)
+    return result
 
 
 def _promoted(mods: dict) -> bool:
@@ -211,17 +297,23 @@ def web_item(card: dict, uid: int, now: int) -> Item | None:
     pinned = (mods.get("module_tag") or {}).get("text") == "置顶" or author.get(
         "is_top"
     ) is True
-    title, body, images = _summary(mods)
     payload = {
+        **_summary(mods),
         "label": DYNAMIC_TYPES[tag],
         "author": text(author.get("name"), 80),
-        "title": title,
-        "body": body,
-        "images": images,
         "avatar": picture(author.get("face")),
         "url": f"https://t.bilibili.com/{did}",
         "ad": _promoted(mods),
     }
+    stats = mods.get("module_stat")
+    if isinstance(stats, dict) and not stats.get("hidden"):
+        payload["stats"] = {
+            key: value
+            for key in ("like", "comment", "forward")
+            if isinstance(entry := stats.get(key), dict)
+            and not entry.get("hidden")
+            and (value := _count(entry.get("count")))
+        }
     kind, key = "dynamic", f"dyn:{did}"
     if tag == "AV":
         major = mods["module_dynamic"]["major"]
@@ -237,10 +329,18 @@ def web_item(card: dict, uid: int, now: int) -> Item | None:
         if not orig or not visible(orig):
             return None
         original = orig["modules"]
-        title2, body2, pictures = _summary(original)
+        quote = _summary(original)
         name = text((original.get("module_author") or {}).get("name"), 80)
-        payload["body"] = f"{body}\n转发 @{name}：{title2} {body2}".strip()[:1800]
-        payload["images"] = images or pictures
+        payload["comment"] = payload["body"]
+        prefix = f"{payload['comment']}\n转发 @{name}：{quote['title']} ".lstrip()
+        payload["body"] = (prefix + quote["body"]).strip()[:1800]
+        # 引用正文只展示参与目标过滤的部分。
+        available = 1800 - len(prefix)
+        if available >= 0:
+            if len(quote["body"]) > available:
+                quote["body"] = quote["body"][:available]
+                quote.pop("runs", None)
+            payload["quote"] = dict(quote, author=name)
         payload["ad"] |= _promoted(original)
     return Item(uid, f"dyn:{did}", key, kind, published, payload, pinned)
 
@@ -318,12 +418,20 @@ def video_page(data: dict, uid: int, page: int) -> Page:
             "label": "投稿",
             "title": text(row.get("title")),
             "body": text(row.get("desc", row.get("description")), 1200),
-            "author": text(row.get("upName", row.get("author")), 80),
+            "author": text(
+                row.get("upName")
+                or row.get("author")
+                or (row.get("owner") or {}).get("name"),
+                80,
+            ),
             "avatar": picture(
-                row.get("upFace") or (row.get("owner") or {}).get("face")
+                row.get("upFace")
+                or (row.get("owner") or {}).get("face")
+                or row.get("face")
             ),
             "url": f"https://www.bilibili.com/video/av{aid}",
             "images": [picture(row.get("pic") or row.get("cover"))],
+            "video": _video_info(row),
         }
         items.append(
             Item(
@@ -350,6 +458,23 @@ def live_start(value) -> int:
     return timestamp(value, int(time.time()))
 
 
+def live_info(room: dict) -> dict:
+    """提取房间详情及批量开播信息中可用的展示字段。"""
+    area = text(room.get("area_name") or room.get("area_v2_name"), 40)
+    parent = text(room.get("parent_area_name") or room.get("area_v2_parent_name"), 40)
+    return {
+        "title": text(room.get("title")),
+        "author": text(room.get("uname"), 80),
+        "avatar": picture(room.get("face")),
+        "area": " · ".join(dict.fromkeys(filter(None, [parent, area]))),
+        "images": [
+            url
+            for key in ("user_cover", "cover_from_user", "cover", "keyframe")
+            if (url := picture(room.get(key)))
+        ][:1],
+    }
+
+
 def live_page(room: dict, uid: int, room_id: int) -> Page:
     """长房间号与实际开播时间共同标识一场直播，轮播不算开播。"""
     require(number(room.get("uid")) == uid, "wrong_owner")
@@ -369,11 +494,8 @@ def live_page(room: dict, uid: int, room_id: int) -> Page:
         ts,
         {
             "label": "开播",
-            "title": text(room.get("title")),
-            "author": text(room.get("uname"), 80),
-            "avatar": picture(room.get("face")),
+            **live_info(room),
             "room": str(rid),
-            "images": [picture(room.get("user_cover") or room.get("keyframe"))],
             "url": f"https://live.bilibili.com/{rid}",
         },
     )
@@ -403,6 +525,9 @@ def season_page(data: dict, sid: int) -> Page:
             continue
         require(row.get("status") in (2, 13), "episode_state")
         key = f"ep:{sid}:{eid}"
+        index = row.get("show_title") or row.get("title")
+        episode = text(str(index) if type(index) is int else index)
+        subtitle = text(row.get("long_title"))
         items.append(
             Item(
                 -sid,
@@ -413,15 +538,9 @@ def season_page(data: dict, sid: int) -> Page:
                 {
                     "label": "番剧更新",
                     "author": text(data.get("title")),
-                    "title": " ".join(
-                        filter(
-                            None,
-                            (
-                                text(row.get("show_title") or row.get("title")),
-                                text(row.get("long_title")),
-                            ),
-                        )
-                    ),
+                    "title": f"{episode} {subtitle}".strip(),
+                    "episode": episode,
+                    "subtitle": subtitle,
                     "images": [picture(row.get("cover") or data.get("cover"))],
                     "cover": picture(data.get("cover")),
                     "url": f"https://www.bilibili.com/bangumi/play/ep{eid}",
