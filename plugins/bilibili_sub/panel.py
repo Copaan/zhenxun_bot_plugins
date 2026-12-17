@@ -4,6 +4,7 @@ import base64
 from collections import defaultdict
 from datetime import datetime
 import re
+import time
 
 from tortoise.expressions import Q, Subquery
 from tortoise.functions import Count
@@ -19,6 +20,7 @@ from .editor import choice, op
 from .filter import FLAGS, RULES
 from .ledger import replay, resolve_delivery, restart_boundary
 from .model import BiliBinding, BiliCursor, BiliDelivery, BiliEvent, BiliHint, BiliSub
+from .network import cooldowns
 from .subscriptions import (
     CHANGED,
     change,
@@ -87,10 +89,18 @@ def _date(value):
     return datetime.fromtimestamp(value).strftime("%m-%d %H:%M") if value else "—"
 
 
-def _credentials():
+def _resume_time(wait: int) -> str:
+    """以管理页其余时间相同的服务器时区显示可重试时间。"""
+    end = datetime.fromtimestamp(int(time.time()) + wait).astimezone()
+    return end.strftime("%m-%d %H:%M:%S UTC%z")
+
+
+def _credentials(waits: dict[str, int]):
     rows = []
     for kind, account in accounts.items():
         meta = account.status()
+        verify_wait = waits.get("api", 0) if kind == "web" else 0
+        scan_wait = max(waits.get("login", 0), verify_wait)
         name = "Web 登录" if kind == "web" else "App 登录"
         desc = "个人空间与关注流" if kind == "web" else "DynSpace 动态对照"
         state = meta["state"]
@@ -115,6 +125,7 @@ def _credentials():
                     kind,
                     account.revision,
                     primary=True,
+                    retry_after=scan_wait,
                     confirm=(
                         f"开始 {name}？请核对手机上的设备与账号。"
                         "授权不只限于读取动态，确认后将在本机加密保存。"
@@ -144,11 +155,22 @@ def _credentials():
                 )
             )
         facts = [["账号", meta["account"] or "—"]]
+        if scan_wait and meta["available"]:
+            label_wait = "核验冷却至" if verify_wait == scan_wait else "扫码冷却至"
+            facts.append([label_wait, _resume_time(scan_wait)])
         if state == "valid":
             facts.append(["登录时间", _date(meta["authorized_at"])])
             if kind == "web":
                 facts.append(["最近核验", _date(meta["verified_at"])])
-                actions.append(op("verify", "核验登录", kind, account.revision))
+                actions.append(
+                    op(
+                        "verify",
+                        "核验登录",
+                        kind,
+                        account.revision,
+                        retry_after=max(verify_wait, meta["verify_wait"]),
+                    )
+                )
             facts.append(["续期", "自动续期" if meta["refreshable"] else "需扫码"])
             if meta["renewed_at"]:
                 facts.append(["最近续期", _date(meta["renewed_at"])])
@@ -469,7 +491,7 @@ async def _bindings(query, params, page):
 
 async def _rows(tab, page, q, flag, bots, params, *, enabled):
     if tab == "accounts":
-        return _credentials(), 1, 2
+        return _credentials(await cooldowns("login", "api")), 1, 2
     if tab == "sleep":
         return [_sleep_settings()], 1, 1
     match = BiliSub.filter(uname__icontains=q)
@@ -589,6 +611,13 @@ async def panel(params: dict, session: str):
         )
     if not accounts["web"].current:
         notices.append("登录 Web 后可核对空间动态并启用关注流。")
+    if tab == "sources":
+        domains = {"api": "Web API", "app": "App", "live": "直播"}
+        waits = await cooldowns(*domains, collecting=True)
+        for group, wait in waits.items():
+            notices.append(f"{domains[group]} 采集暂缓至 {_resume_time(wait)}。")
+        if "api" not in waits and accounts["web"].verifying:
+            notices.append("正在处理 Web 登录，同域采集暂缓。")
 
     return {
         "badge": "OneBot V11",

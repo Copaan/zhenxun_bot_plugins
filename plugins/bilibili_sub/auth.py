@@ -24,7 +24,7 @@ from zhenxun.services.log import logger
 
 from .channels import InvalidAction, Unavailable, number, require
 from .config import DATA_DIR
-from .network import COOKIES, PASSPORT, SITE, lookup, request
+from .network import COOKIES, PASSPORT, SITE, lookup, request, web_login_wait
 from .subscriptions import enabled_profile, instance_active
 
 WEB = PASSPORT + "/x/passport-login/web/"
@@ -210,6 +210,8 @@ def _app_credentials(data: dict) -> dict:
 
 
 async def _refresh_web(current: dict, valid):
+    if wait := await web_login_wait():
+        raise Unavailable("paused", wait)
     cookies = current["cookies"]
     check, _ = await request(WEB + "cookie/info", cookies=cookies, valid=valid)
     info = check.get("data")
@@ -257,6 +259,7 @@ def _login_issue(stage: str, error: Unavailable) -> str:
         "credential": "登录凭据不完整或不匹配",
         "login": "登录未通过，请核对手机或账号状态",
         "denied": "平台拒绝了请求",
+        "paused": "接口暂不可用",
     }.get(error.reason, error.label)
     detail = []
     if error.status is not None:
@@ -289,7 +292,7 @@ class Challenge:
     def report(self) -> dict:
         """仅返回当前会话的可展示状态，不暴露待核验的授权材料。"""
         result: dict = {"state": self.state}
-        if self.failures:
+        if self.message:
             result.update(
                 message=self.message,
                 paused=self.paused,
@@ -298,11 +301,17 @@ class Challenge:
             )
         return result
 
-    def defer(self, message: str) -> dict:
-        """连续两次退避后暂停自动检查，手动操作仍受原期限和频率限制。"""
+    def defer(self, message: str, *, wait: int = 0, skipped: bool = False) -> dict:
+        """按上游冷却和本轮退避中更晚的时间重试，未出网不计入失败次数。"""
+        changed = message != self.message
         self.message = message
-        self.failures += 1
-        self.next_poll = time.monotonic() + (2 if self.paused else 3 * self.failures)
+        if not skipped:
+            self.failures += 1
+        delay = max(2, wait, 0 if self.paused else 3 * self.failures)
+        self.next_poll = time.monotonic() + delay
+        if changed or self.failures == 3:
+            action = "暂停自动检查" if self.paused else f"{delay} 秒后重试"
+            logger.warning(f"B站订阅扫码：{message} {action}")
         return self.report()
 
 
@@ -376,6 +385,7 @@ class Account:
             "available": self.kind == "web" or app_configured(),
             "authorized_at": data.get("authorized_at", 0),
             "verified_at": self._verified_at or data.get("verified_at", 0),
+            "verify_wait": max(0, ceil(self._manual_after - time.monotonic())),
             "renewed_at": data.get("renewed_at", 0),
             "last_issue": self._last_issue,
             "refreshable": bool(data.get("refresh")) and state == "valid",
@@ -415,22 +425,39 @@ class Account:
     def expire(self):
         if self._login and self._login.deadline <= time.monotonic():
             self._login = None
+            logger.info(f"B站订阅 {self.kind} 扫码会话已过期")
+
+    @property
+    def verifying(self) -> bool:
+        """在途授权和有效的扫码会话优先于同域采集。"""
+        scan = self._login
+        return self._lock.locked() or bool(scan and scan.deadline > time.monotonic())
 
     async def start(self, owner: str) -> tuple[str, bytes, int]:
         """每种授权一次只保留一份短时挑战。替换授权前保留仍有效的旧登录。"""
         self.expire()
         if self._lock.locked() or (self._login and self._login.owner != owner):
             raise InvalidAction("已有进行中的授权操作，请稍后重试。")
+        if self._login and self._login.pending is not None:
+            raise InvalidAction("手机已确认，请先完成账号核验或取消本次登录。")
         async with self._lock:
             self._version += 1
             version = self._version
-            self._login = None
             if not await enabled_profile():
                 raise InvalidAction("插件已停用。")
+            if self.kind == "web" and (wait := await web_login_wait()):
+                issue = f"Web 登录接口冷却中，{wait} 秒后可重新申请二维码。"
+                logger.warning(f"B站订阅未出码：{issue}")
+                raise InvalidAction(issue)
+            if version != self._version or not instance_active():
+                raise InvalidAction("本次登录已取消，请重新申请。")
+            self._login = None
             try:
                 return await self._generate(owner, version)
             except Unavailable as error:
-                raise InvalidAction(_login_issue("申请二维码", error)) from None
+                issue = _login_issue("申请二维码", error)
+                logger.warning(f"B站订阅 {self.kind} {issue}")
+                raise InvalidAction(issue) from None
 
     async def _generate(self, owner: str, version: int):
         client = ""
@@ -453,6 +480,7 @@ class Account:
         qrcode.make(link, box_size=6, border=4).save(image)
         self._login = Challenge(owner, code, time.monotonic() + ttl, client=client)
         asyncio.get_running_loop().call_later(ttl, self.expire)
+        logger.info(f"B站订阅 {self.kind} 等待扫码，有效期 {ttl} 秒")
         return self._login.nonce, image.getvalue(), ttl
 
     def cancel(self, owner: str, nonce: str):
@@ -514,10 +542,14 @@ class Account:
                     require(valid(), "account_changed")
                     if code in (86101, 86039, 86090):
                         scan.failures = 0
+                        scan.message = ""
+                        if code == 86090 and scan.state != "scanned":
+                            logger.info(f"B站订阅 {self.kind} 已扫码，等待手机确认")
                         scan.state = "scanned" if code == 86090 else "waiting"
                         return scan.report()
                     if code == 86038:
                         self._login = None
+                        logger.info(f"B站订阅 {self.kind} 二维码已过期（业务码 86038）")
                         return {
                             "state": "expired",
                             "message": "二维码已过期，请重新申请。",
@@ -532,38 +564,57 @@ class Account:
                         raise Unavailable("credential", status=200, code=0)
                     scan.code = ""
                     scan.failures = 0
+                    scan.message = ""
                     scan.state = "scanned"
                     scan.pending = (
                         _web_grant(cookies, data.get("refresh_token"), data.get("url"))
                         if self.kind == "web"
                         else _app_credentials(data)
                     )
+                    logger.info(f"B站订阅 {self.kind} 已收到手机确认")
                 credentials = scan.pending
                 if self.kind == "web":
                     stage = "核验 Web 账号"
                     credentials = await _verified_web(credentials, valid)
                 if not await self._accepts(scan):
                     return {"state": "expired"}
+                stage = "保存授权"
                 credentials["authorized_at"] = int(time.time())
                 self._store(credentials)
                 self._login = None
+                logger.info(f"B站订阅 {self.kind} 登录已保存")
                 return {"state": "done"}
             except Unavailable as error:
                 if not valid():
                     self.cancel(owner, nonce)
                     return {"state": "expired"}
                 issue = _login_issue(stage, error)
-                if not error.wait and (
-                    error.reason == "network"
-                    or (
-                        error.reason == "upstream"
-                        and error.status in (408, 500, 502, 503, 504)
-                    )
-                ):
+                transient = error.reason == "network" or (
+                    error.reason == "upstream"
+                    and error.status in (408, 500, 502, 503, 504)
+                )
+                if error.wait and self.kind == "web" and scan.pending is not None:
+                    skipped = error.reason == "paused"
+                    # 上游秒数按整秒向上落库，核验至少还需留出一次往返时间。
+                    wait = error.wait if skipped else error.wait + 1
+                    if (skipped or transient) and (
+                        time.monotonic() + max(6, wait) + 3 < scan.deadline
+                    ):
+                        return scan.defer(
+                            "账号核验接口冷却中，无需重新扫码。",
+                            wait=wait,
+                            skipped=skipped,
+                        )
+                    issue += "本次授权未保存，请在冷却结束后重新扫码。"
+                if not error.wait and transient:
                     return scan.defer(issue)
+                logger.warning(f"B站订阅 {self.kind} {issue}")
                 self.cancel(owner, nonce)
                 raise InvalidAction(issue) from None
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    f"B站订阅 {self.kind} {stage}未完成：{type(exc).__name__}"
+                )
                 self.cancel(owner, nonce)
                 raise
 
@@ -594,6 +645,8 @@ class Account:
         if self._manual_after > time.monotonic():
             raise InvalidAction("刚刚已请求过核验，请稍后再试。")
         async with self._lock:
+            if wait := await web_login_wait(verify_only=True):
+                raise InvalidAction(f"Web 账号核验接口冷却中，{wait} 秒后可重试。")
             self._manual_after = time.monotonic() + 60
             try:
                 await _verify_web(old["uid"], old["cookies"], lambda: self._data is old)
@@ -667,7 +720,10 @@ class Account:
                 if err.reason == "login" and version == self._version:
                     self.invalidate(old)
                 elif self._data is old:
-                    self._last_issue = err.label
+                    if err.reason != "paused":
+                        self._last_issue = err.label
+                    if err.wait:
+                        self._check_at = time.time() + err.wait
                 raise
 
 

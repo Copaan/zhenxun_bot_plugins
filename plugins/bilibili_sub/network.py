@@ -4,6 +4,7 @@ import asyncio
 from collections import defaultdict
 from email.utils import parsedate_to_datetime
 import json
+from math import ceil
 import re
 import time
 from typing import Literal, overload
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+from zhenxun.services.log import logger
 from zhenxun.services.network_proxy import ProxyPolicyError, proxy_runtime
 
 from .channels import Unavailable, require
@@ -25,17 +27,43 @@ PASSPORT = "https://passport.bilibili.com"
 SITE = "https://www.bilibili.com"
 SHORT = "https://b23.tv"
 MAX_BYTES = 3 * 1024 * 1024
+API_RECOVERY_SECONDS = 30
 COOKIES = ("SESSDATA", "DedeUserID", "bili_jct", "buvid3", "buvid4")
 _locks = defaultdict(asyncio.Lock)
 _next = {}
+_SOURCES = {
+    "/x/polymer/web-dynamic/v1/feed/all": "关注流",
+    "/x/polymer/web-dynamic/v1/feed/space": "Web 空间",
+    "/x/polymer/web-dynamic/v1/detail": "动态详情",
+    "/x/series/recArchivesByKeywords": "Web 投稿",
+    "/x/web-interface/nav": "Web 账号核验",
+    "/x/web-interface/card": "用户资料",
+    "/x/web-interface/search/type": "番剧搜索",
+    "/x/web-interface/view": "视频详情",
+    "/pgc/view/web/season": "Web 番剧",
+    "/pgc/view/v2/app/season": "App 番剧",
+    "/pgc/web/timeline": "番剧日历",
+    "/x/v2/space/archive/cursor": "App 投稿",
+    "/x/v2/space": "App 资料",
+    "/x/v2/view": "App 稿件详情",
+    "/room/v1/Room/get_status_info_by_uids": "直播批查",
+    "/room/v1/Room/get_info": "直播间资料",
+    "/x/passport-login/web/qrcode/generate": "Web 申请二维码",
+    "/x/passport-login/web/qrcode/poll": "Web 扫码查询",
+    "/x/passport-tv-login/qrcode/auth_code": "App 申请二维码",
+    "/x/passport-tv-login/qrcode/poll": "App 扫码查询",
+}
 
 
 def retry_after(value: str) -> int:
     try:
-        if value.isdecimal():
-            return min(int(value), 2**31 - 1)
-        return max(0, int(parsedate_to_datetime(value).timestamp() - time.time()))
-    except (TypeError, ValueError, OverflowError):
+        seconds = (
+            int(value)
+            if value.isdecimal()
+            else ceil(parsedate_to_datetime(value).timestamp() - time.time())
+        )
+        return max(0, min(seconds, 2**31 - 1))
+    except (TypeError, ValueError, OverflowError, OSError):
         return 0
 
 
@@ -45,7 +73,7 @@ def check_code(code, retry=0, *, http=False, scan=False):
     if code in (412, 429, 403, -352, -412, -509, -403):
         reason, retry = "denied", max(1800, retry)
     elif code in (401, -101, -111, -4001):
-        reason, retry = "login", 0
+        reason = "login"
     elif scan and code > 0 and not retry:
         # 扫码中间态交给会话处理，拒绝、负错误码和冷却仍在域锁内生效。
         return
@@ -80,31 +108,67 @@ def _login_trace(valid) -> aiohttp.TraceConfig:
     return trace
 
 
-async def guarded(group, operation):
+async def cooldowns(*groups: str, collecting: bool = False) -> dict[str, int]:
+    """读取各域剩余秒数；API 恢复后的前 30 秒留给交互核验。"""
+    rows = await BiliCursor.filter(
+        source_id=0, channel__in=[f"pause_{group}" for group in groups]
+    ).values_list("channel", "due")
+    now = int(time.time())
+    result = {}
+    for channel, due in rows:
+        group = channel.removeprefix("pause_")
+        if collecting and group == "api":
+            due += API_RECOVERY_SECONDS
+        if due > now:
+            result[group] = due - now
+    return result
+
+
+async def web_login_wait(*, verify_only: bool = False) -> int:
+    """等在途请求写完冷却记录。核验已保存的账号不访问扫码域。"""
+    async with _locks["api"]:
+        waits = await cooldowns("api", "login")
+        return waits.get("api", 0) if verify_only else max(waits.values(), default=0)
+
+
+async def guarded(group, operation, *, source="", verify=False):
     """按访问域串行检查冷却，不因重启或手工检查跳过服务端拒绝。"""
     async with _locks[group]:
-        channel = f"pause_{group}"
-        row = await BiliCursor.get_or_none(source_id=0, channel=channel)
-        if row and row.due > time.time():
-            raise Unavailable("paused", row.due - int(time.time()))
+        wait = (await cooldowns(group)).get(group, 0)
+        if wait:
+            raise Unavailable("paused", wait)
         delay = _next.get(group, 0) - time.monotonic()
         if delay > 0:
             await asyncio.sleep(delay)
         if not await enabled_profile():
             raise Unavailable("disabled")
+        if group == "api" and not verify:
+            from .auth import web
+
+            if web.verifying:
+                raise Unavailable("verifying")
         _next[group] = time.monotonic() + 0.8
         try:
             async with proxy_runtime.request_scope(owner=MODULE):
                 return await asyncio.wait_for(operation(), 18)
         except Unavailable as error:
             if error.wait:
+                now = time.time()
                 await BiliCursor.update_or_create(
                     source_id=0,
-                    channel=channel,
+                    channel=f"pause_{group}",
                     defaults={
-                        "due": int(time.time()) + error.wait,
+                        "checked": int(now),
+                        "due": ceil(now) + error.wait,
                         "state": error.reason,
                     },
+                )
+                code = error.code
+                logger.warning(
+                    f"B站订阅 {group} 域冷却 {error.wait} 秒，"
+                    f"来源：{source or group}，原因：{error.label}，"
+                    f"HTTP {error.status or '-'}，业务码 "
+                    f"{code if type(code) is int and abs(code) < 10**9 else '-'}"
                 )
             raise
         except ProxyPolicyError:
@@ -136,7 +200,7 @@ async def expand_short(code: str) -> str:
             require(0 < len(location) <= 4096, "unverified")
             return location
 
-    return await guarded("short", read)
+    return await guarded("short", read, source="短链解析")
 
 
 @overload
@@ -231,7 +295,10 @@ async def request(
                 check_code(data["code"], wait, scan=True)
             return doc, updated
 
-    return await guarded(groups[origin], read)
+    # 仅记录固定的接口类别，路径中可能包含续期材料。
+    group = groups[origin]
+    source = _SOURCES.get(parsed.path, "授权维护" if group == "login" else "")
+    return await guarded(group, read, source=source, verify=qr == "verify")
 
 
 async def lookup(

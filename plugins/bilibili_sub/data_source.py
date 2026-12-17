@@ -14,6 +14,7 @@ from .auth import accounts, app, app_configured, web
 from .channels import Page, Unavailable, live_info, live_start, number, require
 from .config import limit, setting, sleep_window, sleeping
 from .model import BiliBinding, BiliCursor, BiliDelivery, BiliHint, BiliSub
+from .network import cooldowns
 from .subscriptions import (
     UPLOADS,
     enabled_profile,
@@ -83,6 +84,8 @@ async def _cursors(channel: str, ids, identity="") -> list[BiliCursor]:
 
 async def _error(cur: BiliCursor, error: Exception):
     issue = error if isinstance(error, Unavailable) else Unavailable("schema")
+    if issue.reason in ("paused", "verifying"):
+        return
     if not isinstance(error, Unavailable):
         logger.warning(
             f"B站订阅 {cur.channel} #{cur.source_id} 检查异常：{type(error).__name__}"
@@ -144,6 +147,13 @@ async def _verify(hint, sub):
         return await ledger.confirm_hint(hint, sub, item)
     except Exception as exc:
         issue = exc if isinstance(exc, Unavailable) else Unavailable("schema")
+        if issue.reason in ("paused", "verifying"):
+            # Web 详情可能还需 App 核对。等待备用域恢复时不反复请求 Web。
+            if issue.wait:
+                await BiliHint.filter(id=hint.id, failures=hint.failures).update(
+                    due=int(time.time()) + issue.wait,
+                )
+            return 0
         delay = max(issue.wait, min(21600, 90 * 2 ** min(8, hint.failures)))
         await BiliHint.filter(id=hint.id, failures=hint.failures).update(
             reason=issue.reason,
@@ -227,12 +237,15 @@ async def scan() -> int:
         period = limit("CHECK_TIME", 1, 1440) * 60
         app_period = limit("APP_INTERVAL", 0, 1440) * 60
         feed_period = limit("FEED_INTERVAL", 0, 86400)
-        candidates = await _cursors("video", videos)
-        episodes = await _cursors("season", seasons)
+        paused = await cooldowns("api", "app", collecting=True)
+        api_ready = "api" not in paused and not web.verifying
+        app_ready = "app" not in paused
+        candidates = await _cursors("video", videos) if api_ready else []
+        episodes = await _cursors("season", seasons) if api_ready else []
         candidates.extend(episodes)
         now = int(time.time())
         tasks = []
-        if up and web.current:
+        if api_ready and up and web.current:
             identity = _identity(web.current)
             candidates.extend(
                 await _cursors("web", [s.id for s in up.values()], identity)
@@ -244,14 +257,18 @@ async def scan() -> int:
         if up and app_period and app.current:
             identity = _identity(app.current)
             ids = [s.id for s in up.values()]
-            candidates.extend(await _cursors("app", ids, identity))
-            tasks.extend(await _pending(sources, ids, identity, now))
+            if app_ready:
+                candidates.extend(await _cursors("app", ids, identity))
+            if api_ready:
+                tasks.extend(await _pending(sources, ids, identity, now))
         if app_period and (videos or seasons) and app_configured():
-            candidates.extend(await _cursors(app_api.VIDEO, videos, app_api.VIDEO))
-            candidates.extend(await _cursors(app_api.SEASON, seasons))
-            if videos:
+            # App 番剧与 Web 番剧实际访问同一个 API 域。
+            if api_ready:
+                candidates.extend(await _cursors(app_api.SEASON, seasons))
+            if videos and app_ready:
+                candidates.extend(await _cursors(app_api.VIDEO, videos, app_api.VIDEO))
                 tasks.extend(await _pending(sources, videos, app_api.VIDEO, now))
-        schedule = (await _cursors("calendar", [0]))[0] if seasons else None
+        schedule = (await _cursors("calendar", [0]))[0] if episodes else None
         if schedule and schedule.due <= now:
             await _calendar(schedule, episodes, sources)
             await schedule.refresh_from_db()
@@ -327,7 +344,7 @@ async def scan_live() -> int:
     if _broadcast.locked() or (sleeping() and not setting("COLLECT_DURING_SLEEP")):
         return 0
     async with _broadcast:
-        if not await enabled_profile():
+        if not await enabled_profile() or await cooldowns("live"):
             return 0
         await migrate()
         live_ids = [k for k, opts in (await _demands()).items() if "live" in opts]
@@ -435,6 +452,9 @@ async def maintain():
     for account in accounts.values():
         try:
             await account.maintain()
+        except Unavailable as exc:
+            if exc.reason != "paused":
+                logger.warning(f"B站订阅 {account.kind} 授权维护未完成：{exc.label}")
         except Exception as exc:
             logger.warning(
                 f"B站订阅 {account.kind} 授权维护未完成：{type(exc).__name__}"

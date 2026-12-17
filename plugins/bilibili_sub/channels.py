@@ -21,6 +21,7 @@ CHANNEL_STATUS = {
     "gap": "分页缺口",
     "denied": "上游拒绝",
     "paused": "冷却中",
+    "verifying": "正在核验 Web 登录",
     "login": "登录失效",
     "proxy": "代理不兼容",
     "network": "网络异常",

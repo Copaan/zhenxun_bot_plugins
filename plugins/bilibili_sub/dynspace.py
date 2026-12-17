@@ -468,13 +468,13 @@ def decode(headers, trailers, body: bytes) -> bytes:
             else:
                 statuses.append(code)
     if 7 in statuses or 8 in statuses:
-        raise Unavailable("denied", max(1800, wait))
+        raise Unavailable("denied", max(1800, wait), status=200)
     for code in codes:
         check_code(code, wait)
     if 16 in statuses:
-        raise Unavailable("login")
+        raise Unavailable("login", wait, status=200)
     if not statuses or any(statuses):
-        raise Unavailable("rpc", wait)
+        raise Unavailable("rpc", wait, status=200)
     require(
         _header(headers, b"content-type", b"").split(b";")[0]
         in (b"application/grpc", b"application/grpc+proto")
@@ -595,7 +595,9 @@ async def rpc(method: str, query, credential: dict) -> bytes:
         return raw
 
     try:
-        return await guarded("app", call)
+        return await guarded(
+            "app", call, source="DynSpace" if method == METHOD else "App 动态详情"
+        )
     except Unavailable as exc:
         if not credential and exc.reason == "login":
             raise Unavailable("not_public") from None
