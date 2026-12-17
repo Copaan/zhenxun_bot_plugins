@@ -9,8 +9,8 @@ from tortoise.transactions import in_transaction
 
 from zhenxun.services.log import logger
 
-from . import client, ledger
-from .auth import accounts, app, web
+from . import app_api, client, ledger
+from .auth import accounts, app, app_configured, web
 from .channels import Page, Unavailable, live_info, live_start, number, require
 from .config import limit, setting, sleep_window, sleeping
 from .model import BiliBinding, BiliCursor, BiliDelivery, BiliHint, BiliSub
@@ -112,7 +112,12 @@ async def _page(cur: BiliCursor, sub: BiliSub, interval: int) -> int:
             page = await dynspace(uid, offset, auth)
         elif channel == "video":
             page = await client.videos(uid, offset)
+        elif channel == app_api.VIDEO:
+            page = await app_api.videos(uid, offset)
+        elif channel == app_api.SEASON:
+            page = await app_api.season(-uid)
         else:
+            require(channel == "season")
             page = await client.season(-uid)
         if account:
             require(auth is account.current, "account_changed")
@@ -126,11 +131,16 @@ async def _page(cur: BiliCursor, sub: BiliSub, interval: int) -> int:
 
 async def _verify(hint, sub):
     """独立核对 App 线索，单条被删除或核对失败不影响列表继续发现。"""
-    auth = app.current
     try:
-        require(auth and _identity(auth) == hint.identity, "account_changed")
-        item = await client.detail(sub.uid, hint.marker)
-        require(auth is app.current, "account_changed")
+        if hint.identity == app_api.VIDEO:
+            require(hint.marker.startswith("av:"), "conflict")
+            item = await app_api.video_detail(sub.uid, hint.marker)
+        else:
+            auth = app.current
+            require(auth and _identity(auth) == hint.identity, "account_changed")
+            require(hint.marker.startswith("dyn:"), "conflict")
+            item = await client.detail(sub.uid, hint.marker)
+            require(auth is app.current, "account_changed")
         return await ledger.confirm_hint(hint, sub, item)
     except Exception as exc:
         issue = exc if isinstance(exc, Unavailable) else Unavailable("schema")
@@ -141,6 +151,16 @@ async def _verify(hint, sub):
             due=int(time.time()) + delay,
         )
         return 0
+
+
+async def _pending(sources, ids, identity, now):
+    """按入口限制到期核验量，让动态和投稿分别消化积压。"""
+    hints = (
+        await BiliHint.filter(identity=identity, source_id__in=ids, due__lte=now)
+        .order_by("due", "id")
+        .limit(2)
+    )
+    return [_verify(hint, sources[hint.source_id]) for hint in hints]
 
 
 async def _check_feed(cur, sources, delay):
@@ -225,16 +245,12 @@ async def scan() -> int:
             identity = _identity(app.current)
             ids = [s.id for s in up.values()]
             candidates.extend(await _cursors("app", ids, identity))
-            hints = (
-                await BiliHint.filter(
-                    identity=identity,
-                    source_id__in=ids,
-                    due__lte=now,
-                )
-                .order_by("due", "id")
-                .limit(2)
-            )
-            tasks.extend(_verify(hint, sources[hint.source_id]) for hint in hints)
+            tasks.extend(await _pending(sources, ids, identity, now))
+        if app_period and (videos or seasons) and app_configured():
+            candidates.extend(await _cursors(app_api.VIDEO, videos, app_api.VIDEO))
+            candidates.extend(await _cursors(app_api.SEASON, seasons))
+            if videos:
+                tasks.extend(await _pending(sources, videos, app_api.VIDEO, now))
         schedule = (await _cursors("calendar", [0]))[0] if seasons else None
         if schedule and schedule.due <= now:
             await _calendar(schedule, episodes, sources)
@@ -245,7 +261,11 @@ async def scan() -> int:
         )
         for row in due[: limit("BATCH_SIZE", 1, 32)]:
             sub = sources[row.source_id]
-            delay = app_period if row.channel == "app" else period
+            delay = (
+                app_period
+                if row.channel in ("app", app_api.VIDEO, app_api.SEASON)
+                else period
+            )
             if schedule and row.channel == "season":
                 at = schedule.draft.get(str(-sub.uid), 0)
                 if now < at + 10 < now + delay:

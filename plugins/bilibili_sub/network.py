@@ -19,6 +19,7 @@ from .model import BiliCursor
 from .subscriptions import enabled_profile
 
 API = "https://api.bilibili.com"
+APP = "https://app.bilibili.com"
 LIVE = "https://api.live.bilibili.com"
 PASSPORT = "https://passport.bilibili.com"
 SITE = "https://www.bilibili.com"
@@ -138,9 +139,11 @@ async def request(
 ) -> tuple[dict | str, dict]:
     """凭据仅发给预定站点，不跟随重定向，不与其他会话共享 Cookie。"""
     parsed = urlsplit(url)
-    groups = {API: "api", LIVE: "live", PASSPORT: "login", SITE: "login"}
+    groups = {API: "api", APP: "app", LIVE: "live", PASSPORT: "login", SITE: "login"}
     origin = f"{parsed.scheme}://{parsed.netloc}"
     require(origin in groups and not parsed.query and not parsed.fragment)
+    if origin == APP:
+        require(not (cookies or post or form or html), "credential")
     headers = {
         "User-Agent": "Mozilla/5.0 (compatible; ZhenxunSubscription/2.0)",
         "Referer": "https://space.bilibili.com/" if origin == API else SITE + "/",

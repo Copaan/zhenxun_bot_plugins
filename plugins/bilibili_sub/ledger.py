@@ -8,6 +8,7 @@ from tortoise.transactions import in_transaction
 
 from zhenxun.services.log import logger
 
+from . import app_api
 from .channels import InvalidAction, Item, Page, Unavailable, require
 from .filter import matches
 from .model import BiliBinding, BiliCursor, BiliDelivery, BiliEvent, BiliHint, BiliSub
@@ -16,6 +17,7 @@ from .subscriptions import allowed, instance_active, is_paused, write_lock
 MAX_PAGES = 12
 ANCHORS = 32
 DRAFT_TTL = 3600
+PAGED = ("web", "video", "app", app_api.VIDEO)
 
 
 def wanted(row: BiliBinding, event: BiliEvent, *, replay=False) -> bool:
@@ -68,6 +70,17 @@ async def _record(db, sub: BiliSub, items: list[Item], started: int, now: int) -
         require(
             item.uid == sub.uid and item.kind in ("dynamic", "video", "season", "live")
         )
+        if item.payload.get("precision") == 60:
+            # 分钟内恰好新增或恢复订阅时，必须等精确时间，不能提前排除某个目标。
+            bounds = [started] + [
+                max(row.since, row.options.get("after", {}).get(item.kind, 0))
+                for row in targets
+                if row.options.get(item.kind) and not is_paused(row.options)
+            ]
+            require(
+                not any(item.published < t < item.published + 60 for t in bounds),
+                "timestamp",
+            )
         prior = existing.get(item.key)
         if prior:
             if not (
@@ -111,7 +124,9 @@ def _join(cursor: BiliCursor, page: Page):
     draft = cursor.draft
     if not page.items:
         require(
-            cursor.channel == "video" and not cursor.anchors and not cursor.pins,
+            cursor.channel in ("video", app_api.VIDEO)
+            and not cursor.anchors
+            and not cursor.pins,
             "empty",
         )
         return [], [], []
@@ -185,7 +200,7 @@ async def accept(cursor: BiliCursor, sub: BiliSub, page: Page, interval: int) ->
     async with write_lock, in_transaction() as db:
         baseline = not cursor.verified
         channel = cursor.channel
-        if channel in ("web", "video", "app"):
+        if channel in PAGED:
             try:
                 joined = _join(cursor, page)
             except Unavailable as exc:
@@ -216,7 +231,7 @@ async def accept(cursor: BiliCursor, sub: BiliSub, page: Page, interval: int) ->
             pins = []
             items = page.items
             anchors = [it.marker for it in items][:ANCHORS]
-        if channel == "app":
+        if channel in ("app", app_api.VIDEO):
             if not baseline and items:
                 known = set(
                     await BiliEvent.filter(
@@ -267,6 +282,7 @@ async def accept(cursor: BiliCursor, sub: BiliSub, page: Page, interval: int) ->
 async def confirm_hint(hint: BiliHint, sub: BiliSub, item: Item | None) -> int:
     """受限条目只丢弃线索，详情与线索冲突则不提交。"""
     async with write_lock, in_transaction() as db:
+        require(instance_active() and hint.source_id == sub.id, "conflict")
         if (
             not await BiliHint.filter(id=hint.id, identity=hint.identity)
             .using_db(db)
@@ -279,7 +295,14 @@ async def confirm_hint(hint: BiliHint, sub: BiliSub, item: Item | None) -> int:
             item.marker == hint.marker and item.key == hint.key and item.uid == sub.uid,
             "conflict",
         )
-        require(instance_active(), "conflict")
+        if item.published + item.payload.get("precision", 1) <= hint.started:
+            return 0
+        if not sub.uname and (name := item.payload.get("author")):
+            await (
+                BiliSub.filter(id=sub.id, uname=sub.uname)
+                .using_db(db)
+                .update(uname=name)
+            )
         return await _record(db, sub, [item], hint.started, int(time.time()))
 
 
@@ -330,9 +353,7 @@ async def failed(cursor: BiliCursor, exc: Unavailable):
 
 async def restart_boundary(cur_id: int, revision: str, operator: str):
     """仅允许管理员对无法衔接的单个入口重新建基线，不修改其他来源和投递。"""
-    cur = await BiliCursor.get_or_none(
-        id=cur_id, state="gap", channel__in=("web", "video", "app")
-    )
+    cur = await BiliCursor.get_or_none(id=cur_id, state="gap", channel__in=PAGED)
     if not cur or revision != str(cur.revision):
         raise InvalidAction("采集进度已变化，请刷新后核对。")
     changed = await BiliCursor.filter(

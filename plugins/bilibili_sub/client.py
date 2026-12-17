@@ -1,10 +1,12 @@
 """独立的元数据读取入口。关注流和空间不共享游标，投稿与直播不依赖登录。"""
 
+from dataclasses import replace
 import re
 import time
 from urllib.parse import urlsplit
 
-from .auth import web
+from . import app_api
+from .auth import app_configured, web
 from .channels import (
     InvalidAction,
     Unavailable,
@@ -19,6 +21,7 @@ from .channels import (
     web_item,
     web_page,
 )
+from .config import setting
 from .network import API, expand_short, lookup, request
 from .subscriptions import Source
 
@@ -64,12 +67,52 @@ async def web_dynamics(uids: set[int], cursor="", *, feed=False):
 
 
 async def detail(uid: int, marker: str):
-    """仅对 App 新发现且未记录的 ID 检查公开详情，不能核实时保留断点。"""
+    """优先核实 Web 秒级时间。传输异常可用公开 App 详情，拒绝及权限不明不换源。"""
+    from .dynspace import detail as app_detail
+
     did = marker.removeprefix("dyn:")
-    data = await _web_lookup(DYNAMIC + "detail", {"id": did, "features": FEATURES})
-    item = data["item"]
-    require(item["id_str"] == did, "wrong_owner")
-    return web_item(item, uid, int(time.time()))
+    fallback = setting("ENABLE_APP_DETAIL_FALLBACK") and setting("APP_INTERVAL") > 0
+    try:
+        data = await _web_lookup(DYNAMIC + "detail", {"id": did, "features": FEATURES})
+    except Unavailable as exc:
+        if not fallback or exc.wait or exc.reason not in ("network", "empty"):
+            raise
+        return await app_detail(uid, marker)
+    item = data.get("item")
+    if not isinstance(item, dict):
+        raise Unavailable("unverified")
+    require(item.get("id_str") == did, "conflict")
+    author = (item.get("modules") or {}).get("module_author") or {}
+    if "mid" in author:
+        require(number(author["mid"]) == uid, "wrong_owner")
+    if not fallback or author.get("pub_ts") is not None:
+        return web_item(item, uid, int(time.time()), strict=True)
+    if not visible(item, strict=True):
+        return None
+    require(
+        "mid" in author and author.get("type") == "AUTHOR_TYPE_NORMAL", "wrong_owner"
+    )
+    if item.get("type") == "DYNAMIC_TYPE_FORWARD":
+        require(item.get("orig"), "unverified")
+        if not visible(item["orig"], strict=True):
+            return None
+    other = await app_detail(uid, marker)
+    if not other:
+        return None
+    modules = {
+        **item["modules"],
+        "module_author": {**author, "pub_ts": other.published},
+    }
+    result = web_item({**item, "modules": modules}, uid, int(time.time()), strict=True)
+    if result:
+        require(
+            result.key == other.key
+            and result.payload["label"] == other.payload["label"],
+            "conflict",
+        )
+        result.payload["precision"] = other.payload.get("precision", 1)
+        result.payload["ad"] |= other.payload.get("ad", False)
+    return result
 
 
 async def videos(uid: int, cursor: str):
@@ -145,24 +188,46 @@ async def _user(uid: int, live: bool, verify: bool) -> Source:
     """聊天直接按 UID 绑定，管理页在确认前额外核对资料。"""
     if not verify:
         return Source(uid, live=live)
-    if live:
-        record = (await rooms([uid])).get(str(uid))
-        if not isinstance(record, dict) or not record.get("room_id"):
-            raise InvalidAction(
-                "该 UID 暂无可核对的直播间，请确认主播 UID 或改用房间号。"
+    extra = setting("APP_INTERVAL") > 0 and app_configured()
+    src = Source(uid)
+    try:
+        if live:
+            record = (await rooms([uid])).get(str(uid))
+            if not isinstance(record, dict):
+                raise Unavailable("missing_room")
+            require(number(record.get("uid", uid)) == uid, "wrong_owner")
+            require(record.get("room_id"), "missing_room")
+            src = Source(
+                uid,
+                text(record.get("uname"), 80),
+                number(record["room_id"]),
+                picture(record.get("face")),
             )
-        require(number(record.get("uid", uid)) == uid, "wrong_owner")
-        room = number(record["room_id"])
-        if title := text(record.get("uname"), 80):
-            return Source(uid, title, room, picture(record.get("face")))
-    else:
-        room = None
-    data = await _web_lookup("/x/web-interface/card", {"mid": str(uid)})
-    card = data["card"]
-    require(number(card["mid"]) == uid, "wrong_owner")
-    name = text(card.get("name"), 80)
-    require(name, "unverified")
-    return Source(uid, name, room, picture(card.get("face")))
+        if not src.title:
+            data = await _web_lookup("/x/web-interface/card", {"mid": str(uid)})
+            card = data.get("card")
+            if not isinstance(card, dict):
+                raise Unavailable("empty")
+            require(number(card.get("mid")) == uid, "wrong_owner")
+            name = text(card.get("name"), 80)
+            require(name, "unverified")
+            src = replace(src, title=name, image=src.image or picture(card.get("face")))
+    except Unavailable as exc:
+        if (
+            extra
+            and not exc.wait
+            and exc.reason in ("network", "empty", "missing_room", "unverified")
+        ):
+            other = await app_api.profile(uid, live=live)
+            require(not src.room or src.room == other.room, "wrong_room")
+            return other
+        raise
+    if not src.image and extra:
+        try:
+            return replace(src, image=(await app_api.profile(uid)).image)
+        except Unavailable:
+            pass
+    return src
 
 
 async def _room(rid: int, verify: bool) -> Source:
@@ -323,5 +388,11 @@ async def resolve(value: str, kind: str = "auto", *, verify=False) -> list[Sourc
                 raise InvalidAction("请检查番剧编号。")
             return await _search(value)
         return [await _user(identifier(value), kind == "live", verify)]
+    except Unavailable as exc:
+        if exc.reason == "missing_room":
+            raise InvalidAction(
+                "该 UID 暂无可核对的直播间，请确认主播 UID 或改用房间号。"
+            ) from None
+        raise
     except (KeyError, IndexError, TypeError, AttributeError):
         raise Unavailable("schema") from None

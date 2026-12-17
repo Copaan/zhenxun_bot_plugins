@@ -16,7 +16,11 @@ SETTINGS = {
     "BATCH_SIZE": (8, "每轮最多处理的到期来源数，按最久未检查优先"),
     "LIVE_INTERVAL": (120, "直播状态批量检查间隔（秒，至少 60）"),
     "FEED_INTERVAL": (180, "Web 关注流检查间隔（秒，至少 60，0 关闭）"),
-    "APP_INTERVAL": (60, "已授权 DynSpace 对照间隔（分钟，0 关闭）"),
+    "APP_INTERVAL": (60, "App 动态、公开投稿和番剧对照间隔（分钟，0 关闭）"),
+    "ENABLE_APP_DETAIL_FALLBACK": (
+        False,
+        "Web 核对异常时尝试公开 App 动态详情，受上游限制时同域采集将冷却",
+    ),
     "DELIVERY_LIMIT": (5, "每轮最多处理的投递条数，剩余内容留在队列"),
     "ENABLE_AT_ALL": (False, "允许有权限的 Bot 根据各目标设置 @全体"),
     "ENABLE_SLEEP_MODE": (False, "开启定时休眠，结束后每个会话首轮超过 3 条合并发送"),

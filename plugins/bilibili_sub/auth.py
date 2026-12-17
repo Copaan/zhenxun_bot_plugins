@@ -42,7 +42,7 @@ JNrRuoEUXpabUzGB8QIDAQAB
 
 @lru_cache(maxsize=1)
 def _sdk_signer():
-    """仅复用 SDK 的电视端请求签名，网络和登录状态由本插件管理。"""
+    """复用 SDK 的请求签名，网络和登录状态由本插件管理。"""
     try:
         from bilibili_api.utils.network import _enc_sign
     except Exception:
@@ -63,8 +63,8 @@ def app_configured() -> bool:
     return bool(_app_client())
 
 
-def _tv_params(**values) -> dict:
-    """以部署方配置或 SDK 生成电视端扫码与续期的表单。"""
+def signed_params(**values) -> dict:
+    """用部署方配置或 SDK 签名扫码、续期和公开资料请求。"""
     client = _app_client()
     if not client:
         raise InvalidAction("电视端登录暂不可用，请检查插件依赖和客户端配置。")
@@ -364,7 +364,7 @@ class Account:
         else:
             client = _app_client()
             doc, _ = await request(
-                TV + "auth_code", post=True, form=_tv_params(local_id="0")
+                TV + "auth_code", post=True, form=signed_params(local_id="0")
             )
             ttl = 60
         link, code = _qr_link(doc.get("data"), web=self.kind == "web")
@@ -421,7 +421,7 @@ class Account:
                     doc, cookies = await request(
                         TV + "poll",
                         post=True,
-                        form=_tv_params(local_id="0", auth_code=scan.code),
+                        form=signed_params(local_id="0", auth_code=scan.code),
                         accepted=(86038, 86039, 86090),
                         valid=valid,
                     )
@@ -525,7 +525,7 @@ class Account:
                         PASSPORT + "/api/v2/oauth2/refresh_token",
                         post=True,
                         valid=lambda: self._data is old and self._compatible(old),
-                        form=_tv_params(
+                        form=signed_params(
                             access_key=old["access"], refresh_token=old["refresh"]
                         ),
                     )

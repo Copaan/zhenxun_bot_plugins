@@ -10,8 +10,8 @@ from tortoise.functions import Count
 
 from zhenxun.models.group_console import GroupConsole
 
-from . import editor
-from .auth import accounts
+from . import app_api, editor
+from .auth import accounts, app_configured
 from .channels import CHANNEL_STATUS, InvalidAction, Unavailable
 from .config import save_sleep, setting, sleep_revision, sleep_times, sleeping
 from .data_source import prioritize
@@ -42,9 +42,11 @@ TABS = {
 CHANNEL = {
     "web": "Web 空间",
     "app": "App DynSpace",
-    "video": "投稿",
+    "video": "Web 投稿",
+    app_api.VIDEO: "App 投稿",
     "live": "直播",
-    "season": "番剧",
+    "season": "Web 番剧",
+    app_api.SEASON: "App 番剧",
     "calendar": "番剧日历",
     "feed": "关注流",
 }
@@ -90,7 +92,7 @@ def _credentials():
     for kind, account in accounts.items():
         meta = account.status()
         name = "Web 登录" if kind == "web" else "App 登录"
-        desc = "个人空间与关注流" if kind == "web" else "DynSpace 第二信源"
+        desc = "个人空间与关注流" if kind == "web" else "DynSpace 动态对照"
         state = meta["state"]
         label, tone = {
             "missing": ("未登录", "muted"),
@@ -102,7 +104,7 @@ def _credentials():
         hint = (
             "空间逐个核对，关注流仅用于加速，不会自动关注。关闭页面后仍会定期核验。"
             if kind == "web"
-            else "用哔哩哔哩 App 扫码，手机上会显示电视端登录。与 Web 分开保存。"
+            else "扫码时请核对电视端登录提示。App 投稿、番剧和用户资料无需登录。"
         )
         actions = []
         if meta["available"]:
@@ -152,6 +154,9 @@ def _credentials():
                 facts.append(["最近续期", _date(meta["renewed_at"])])
         if kind == "app" and meta["expires"]:
             facts.append(["到期时间", _date(meta["expires"])])
+        if kind == "app" and setting("APP_INTERVAL") > 0:
+            fallback = setting("ENABLE_APP_DETAIL_FALLBACK")
+            facts.append(["动态详情", "Web 优先，App 备用" if fallback else "仅 Web"])
         rows.append(
             {
                 "id": kind,
@@ -233,9 +238,16 @@ def _source(cur, sub, waiting):
     hint = "检查失败不会覆盖上次已核实的进度。" if cur.failures else ""
     if cur.state == "paging" and not cur.failures:
         state = "续查分页"
-    interval = {"app": "APP_INTERVAL", "feed": "FEED_INTERVAL"}.get(cur.channel)
-    if interval and setting(interval) == 0:
+    interval = {
+        "app": "APP_INTERVAL",
+        app_api.VIDEO: "APP_INTERVAL",
+        app_api.SEASON: "APP_INTERVAL",
+        "feed": "FEED_INTERVAL",
+    }.get(cur.channel)
+    if interval and setting(interval) <= 0:
         state, tone = "已关闭", "muted"
+    elif cur.channel in (app_api.VIDEO, app_api.SEASON) and not app_configured():
+        state, tone = "签名不可用", "warn"
     elif (
         cur.channel in ("web", "feed", "app")
         and not accounts["app" if cur.channel == "app" else "web"].current
@@ -262,7 +274,9 @@ def _source(cur, sub, waiting):
             )
         )
     reasons = (
-        waiting.get((cur.source_id, cur.identity), {}) if cur.channel == "app" else {}
+        waiting.get((cur.source_id, cur.identity), {})
+        if cur.channel in ("app", app_api.VIDEO)
+        else {}
     )
     count = sum(reasons.values())
     if count and state == "已核实":
@@ -520,7 +534,7 @@ async def _rows(tab, page, q, flag, bots, params, *, enabled):
             page,
             count,
         )
-    app_ids = [r.source_id for r in entries if r.channel == "app"]
+    app_ids = [r.source_id for r in entries if r.channel in ("app", app_api.VIDEO)]
     waiting = defaultdict(dict)
     if app_ids:
         fields = ("source_id", "identity", "reason")

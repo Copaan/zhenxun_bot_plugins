@@ -38,6 +38,7 @@ CHANNEL_STATUS = {
     "rpc": "App 通信异常",
     "upstream": "上游异常",
     "credential": "授权校验失败",
+    "not_public": "公开接口需授权",
     "qr": "登录码无效",
     "unverified": "未核实",
     "conflict": "数据冲突",
@@ -137,26 +138,49 @@ class Page:
     room: int | None = None
 
 
-def visible(card: dict) -> bool:
+def restricted_video(video: dict) -> bool:
+    """各入口一致排除明确标为专属或付费的稿件。"""
+    rights = video.get("rights")
+    return bool(
+        video.get("is_only_fans")
+        or video.get("is_upower_exclusive")
+        or video.get("is_pugv")
+        or video.get("is_ugcpay")
+        or video.get("ugc_pay")
+        or (
+            isinstance(rights, dict)
+            and any(
+                rights.get(k) for k in ("pay", "arc_pay", "ugc_pay", "ugc_pay_preview")
+            )
+        )
+    )
+
+
+def visible(card: dict, *, strict=False) -> bool:
+    """详情核对时区分明确受限与信息不足，后者保留在线索队列。"""
     basic = card.get("basic") or {}
     mods = card.get("modules") or {}
     major = (mods.get("module_dynamic") or {}).get("major") or {}
-    return (
+    if (
+        basic.get("is_only_fans") is True
+        or mods.get("module_blocked") is not None
+        or major.get("type") in ("MAJOR_TYPE_BLOCKED", "MAJOR_TYPE_NONE_BLOCKED")
+        or major.get("blocked") not in (None, False)
+        or (major.get("opus") or {}).get("paywall") not in (None, False)
+        or restricted_video(major.get("archive") or {})
+        or (card.get("visible") is False and basic.get("in_audit") is False)
+    ):
+        return False
+    public = (
         card.get("visible") is True
         and basic.get("is_only_fans") is False
         and basic.get("in_audit") is False
-        and not any(
-            mods.get(k) is not None
-            for k in (
-                "module_fold",
-                "module_blocked",
-                "module_item_null",
-            )
-        )
-        and major.get("type") not in ("MAJOR_TYPE_BLOCKED", "MAJOR_TYPE_NONE_BLOCKED")
-        and not major.get("blocked")
-        and not (major.get("opus") or {}).get("paywall")
+        and mods.get("module_fold") is None
+        and mods.get("module_item_null") is None
     )
+    if strict:
+        require(public, "unverified")
+    return public
 
 
 def _count(value) -> str:
@@ -279,12 +303,26 @@ def _promoted(mods: dict) -> bool:
     )
 
 
-def web_item(card: dict, uid: int, now: int) -> Item | None:
+def add_quote(payload: dict, quote: dict, name: str):
+    """只展示参与当前目标过滤的原文部分。"""
+    payload["comment"] = payload["body"]
+    prefix = f"{payload['comment']}\n转发 @{name}：{quote['title']} ".lstrip()
+    payload["body"] = (prefix + quote["body"]).strip()[:1800]
+    available = 1800 - len(prefix)
+    if available >= 0:
+        if len(quote["body"]) > available:
+            quote["body"] = quote["body"][:available]
+            quote.pop("runs", None)
+        payload["quote"] = dict(quote, author=name)
+
+
+def web_item(card: dict, uid: int, now: int, *, strict=False) -> Item | None:
     """转发使用外层动态 ID。只有作者和稿件可对齐的直接投稿才与投稿列表合并。"""
-    if not visible(card):
+    if not visible(card, strict=strict):
         return None
     tag = (card.get("type") or "").removeprefix("DYNAMIC_TYPE_")
     if tag not in DYNAMIC_TYPES:
+        require(not strict, "unverified")
         return None
     mods = card["modules"]
     author = mods["module_author"]
@@ -293,6 +331,7 @@ def web_item(card: dict, uid: int, now: int) -> Item | None:
         "wrong_owner",
     )
     did = str(number(card["id_str"]))
+    require(author.get("pub_ts") is not None, "timestamp")
     published = timestamp(author["pub_ts"], now)
     pinned = (mods.get("module_tag") or {}).get("text") == "置顶" or author.get(
         "is_top"
@@ -326,22 +365,20 @@ def web_item(card: dict, uid: int, now: int) -> Item | None:
         payload["url"] = f"https://www.bilibili.com/video/av{aid}"
     elif tag == "FORWARD":
         orig = card.get("orig")
-        if not orig or not visible(orig):
+        require(orig or not strict, "unverified")
+        if not orig or not visible(orig, strict=strict):
             return None
         original = orig["modules"]
         quote = _summary(original)
+        require(
+            not strict or any(quote.get(k) for k in ("title", "body", "images")),
+            "unverified",
+        )
         name = text((original.get("module_author") or {}).get("name"), 80)
-        payload["comment"] = payload["body"]
-        prefix = f"{payload['comment']}\n转发 @{name}：{quote['title']} ".lstrip()
-        payload["body"] = (prefix + quote["body"]).strip()[:1800]
-        # 引用正文只展示参与目标过滤的部分。
-        available = 1800 - len(prefix)
-        if available >= 0:
-            if len(quote["body"]) > available:
-                quote["body"] = quote["body"][:available]
-                quote.pop("runs", None)
-            payload["quote"] = dict(quote, author=name)
+        add_quote(payload, quote, name)
         payload["ad"] |= _promoted(original)
+    if strict:
+        require(payload["title"] or payload["body"] or payload["images"], "unverified")
     return Item(uid, f"dyn:{did}", key, kind, published, payload, pinned)
 
 
@@ -377,6 +414,51 @@ def web_page(data: dict, uids: set[int], *, feed=False) -> Page:
     return Page(items, cursor)
 
 
+def video_item(row: dict, uid: int, now: int) -> Item | None:
+    """核对单条稿件及其作者，统一 Web 投稿与 App 详情的内容身份。"""
+    owners = [row[k] for k in ("upMid", "mid") if k in row]
+    if "owner" in row:
+        owners.append(row["owner"]["mid"])
+    require(owners and all(number(n) == uid for n in owners), "wrong_owner")
+    if (
+        type(row.get("state", 0)) is not int
+        or row.get("state", 0) != 0
+        or restricted_video(row)
+        or row.get("in_audit")
+        or row.get("visible") is False
+    ):
+        return None
+    aid = number(row["aid"])
+    require(row.get("is_top", False) in (0, 1), "schema")
+    published = timestamp(row.get("pubdate", row.get("created")), now)
+    payload = {
+        "label": "投稿",
+        "title": text(row.get("title")),
+        "body": text(row.get("desc", row.get("description")), 1200),
+        "author": text(
+            row.get("upName")
+            or row.get("author")
+            or (row.get("owner") or {}).get("name"),
+            80,
+        ),
+        "avatar": picture(
+            row.get("upFace") or (row.get("owner") or {}).get("face") or row.get("face")
+        ),
+        "url": f"https://www.bilibili.com/video/av{aid}",
+        "images": [picture(row.get("pic") or row.get("cover"))],
+        "video": _video_info(row),
+    }
+    return Item(
+        uid,
+        f"av:{aid}",
+        f"av:{uid}:{aid}",
+        "video",
+        published,
+        payload,
+        bool(row.get("is_top")),
+    )
+
+
 def video_page(data: dict, uid: int, page: int) -> Page:
     """投稿页可能不足一页，是否继续以页号和总数为准。"""
     meta = data["page"]
@@ -395,55 +477,8 @@ def video_page(data: dict, uid: int, page: int) -> Page:
         return Page([])
     require(isinstance(rows, list) and 0 < len(rows) <= size, "empty")
     require((page - 1) * size + len(rows) <= total, "paging")
-    items = []
     now = int(time.time())
-    for row in rows:
-        owners = [row[k] for k in ("upMid", "mid") if k in row]
-        if "owner" in row:
-            owners.append(row["owner"]["mid"])
-        require(owners and all(number(n) == uid for n in owners), "wrong_owner")
-        if (
-            type(row.get("state", 0)) is not int
-            or row.get("state", 0) != 0
-            or row.get("is_only_fans")
-            or row.get("in_audit")
-            or row.get("is_upower_exclusive")
-            or row.get("visible") is False
-        ):
-            continue
-        aid = number(row["aid"])
-        require(row.get("is_top", False) in (0, 1), "schema")
-        published = timestamp(row.get("pubdate", row.get("created")), now)
-        payload = {
-            "label": "投稿",
-            "title": text(row.get("title")),
-            "body": text(row.get("desc", row.get("description")), 1200),
-            "author": text(
-                row.get("upName")
-                or row.get("author")
-                or (row.get("owner") or {}).get("name"),
-                80,
-            ),
-            "avatar": picture(
-                row.get("upFace")
-                or (row.get("owner") or {}).get("face")
-                or row.get("face")
-            ),
-            "url": f"https://www.bilibili.com/video/av{aid}",
-            "images": [picture(row.get("pic") or row.get("cover"))],
-            "video": _video_info(row),
-        }
-        items.append(
-            Item(
-                uid,
-                f"av:{aid}",
-                f"av:{uid}:{aid}",
-                "video",
-                published,
-                payload,
-                bool(row.get("is_top")),
-            )
-        )
+    items = [item for row in rows if (item := video_item(row, uid, now))]
     require(items, "unverified")
     return Page(items, str(page + 1) if page * size < total else "")
 
